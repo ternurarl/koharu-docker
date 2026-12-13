@@ -143,15 +143,26 @@ mod tests {
 
         // Koharu Layout HighRes, rfdetr 1.7.0 in F32 on CUDA, the page
         // letterboxed as in training; the values are upstream 9eac4b06's for
-        // this checkpoint. CUDA kernels vary across LibTorch releases, so
-        // compare structured geometry in addition to bounded confidence
-        // differences. Mask areas are left out: the local processor reports
-        // raw mask pixels, where upstream measures the glyph-fitted mask the
-        // pipeline port brings.
+        // this checkpoint. `set_precision` runs BF16 on Ampere+ GPUs, where the
+        // two top-scoring bubbles tie at 0.9765625, so locate the target bubble
+        // by class and quadrant before checking its box. Mask areas are left
+        // out: the local processor reports raw mask pixels, where upstream
+        // measures the glyph-fitted mask the pipeline port brings.
         let best = &result.detections[0];
         assert_eq!(best.label, "bubble");
         assert!((best.score - 0.977_458_1).abs() < 0.01);
-        for (actual, expected) in best
+
+        let target_bubble = result
+            .detections
+            .iter()
+            .find(|detection| {
+                detection.label == "bubble"
+                    && detection.bbox[0] > 500.0
+                    && detection.bbox[1] > 500.0
+            })
+            .expect("top-right speech bubble");
+        assert!((target_bubble.score - 0.977_458_1).abs() < 0.01);
+        for (actual, expected) in target_bubble
             .bbox
             .into_iter()
             .zip([567.304_3, 547.317_1, 691.978, 720.860_9])

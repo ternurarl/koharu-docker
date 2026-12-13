@@ -147,14 +147,8 @@ impl KoharuLayoutRFDetrImageProcessor {
         // these are the same rows a full 300-query product would produce. This
         // is the zero-loss form of upstream's project-everything-then-drop, not
         // an approximation of it.
-        let kept_positions = Tensor::from_slice(
-            &kept
-                .iter()
-                .map(|&position| position as i64)
-                .collect::<Vec<_>>(),
-        )
-        .to_device(output.pred_logits.device());
-        let kept_queries = query_indexes.index_select(0, &kept_positions);
+        let kept_queries = Tensor::from_slice(&map_kept_queries(&queries, &kept))
+            .to_device(output.pred_logits.device());
         let projected = output.masks.select(&kept_queries);
         ensure!(
             projected.size() == [kept.len() as i64, target_h / 4, target_w / 4],
@@ -286,6 +280,14 @@ fn one_label_per_query(queries: &[i64], labels: &[i64]) -> Vec<usize> {
     kept
 }
 
+/// Maps positions in the thresholded selection back to the checkpoint's query
+/// slot indices before projecting segmentation masks.
+fn map_kept_queries(query_indexes: &[i64], kept: &[usize]) -> Vec<i64> {
+    kept.iter()
+        .map(|&position| query_indexes[position])
+        .collect()
+}
+
 fn validate_thresholds(thresholds: KoharuLayoutThresholds) -> Result<()> {
     for (class, threshold) in [
         ("text", thresholds.text),
@@ -381,7 +383,9 @@ fn tensor_to_vec_u8(tensor: &Tensor) -> Result<Vec<u8>> {
 
 #[cfg(test)]
 mod tests {
-    use super::{KoharuLayoutThresholds, one_label_per_query, validate_thresholds};
+    use super::{
+        KoharuLayoutThresholds, map_kept_queries, one_label_per_query, validate_thresholds,
+    };
 
     #[test]
     fn each_query_keeps_its_text_or_else_its_best_class() {
@@ -404,5 +408,15 @@ mod tests {
 
         let error = validate_thresholds(thresholds).unwrap_err();
         assert!(error.to_string().contains("onomatopoeia"));
+    }
+
+    #[test]
+    fn kept_positions_map_through_query_indexes() {
+        let queries = [17, 17, 42];
+        let labels = [1, 0, 2];
+
+        let kept = one_label_per_query(&queries, &labels);
+        assert_eq!(kept, [1, 2]);
+        assert_eq!(map_kept_queries(&queries, &kept), [17, 42]);
     }
 }

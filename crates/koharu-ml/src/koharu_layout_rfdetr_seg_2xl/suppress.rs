@@ -29,7 +29,21 @@ const NESTED: f32 = 0.8;
 /// them against their glyphs.
 pub(super) fn suppress(detections: &mut Vec<KoharuLayoutDetection>) {
     let mut ranked: Vec<usize> = (0..detections.len()).collect();
-    ranked.sort_by(|&left, &right| detections[right].score.total_cmp(&detections[left].score));
+    // Break equal-score ties (for instance when BF16 quantizes nearby bubbles to
+    // the same value) by bounding box coordinates so output does not depend on
+    // raw query ordering.
+    ranked.sort_by(|&left, &right| {
+        detections[right]
+            .score
+            .total_cmp(&detections[left].score)
+            .then_with(|| {
+                (0..4).fold(std::cmp::Ordering::Equal, |ordering, axis| {
+                    ordering.then_with(|| {
+                        detections[left].bbox[axis].total_cmp(&detections[right].bbox[axis])
+                    })
+                })
+            })
+    });
     let mut kept = vec![false; detections.len()];
     for candidate in ranked {
         kept[candidate] = !detections
@@ -167,5 +181,20 @@ mod tests {
         suppress(&mut detections);
 
         assert_eq!(labels(&detections), [("text", 0.9), ("bubble", 0.8)]);
+    }
+
+    #[test]
+    fn tied_overlapping_detections_resolve_deterministically() {
+        let a = detection("bubble", 0.976_562_5, [257.0, 548.0, 362.0, 700.0]);
+        let b = detection("bubble", 0.976_562_5, [260.0, 550.0, 365.0, 702.0]);
+
+        let mut forward = vec![a.clone(), b.clone()];
+        let mut reversed = vec![b, a];
+        suppress(&mut forward);
+        suppress(&mut reversed);
+
+        assert_eq!(forward.len(), 1);
+        assert_eq!(reversed.len(), 1);
+        assert_eq!(forward[0].bbox, reversed[0].bbox);
     }
 }
