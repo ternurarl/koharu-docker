@@ -247,9 +247,7 @@ fn resize_bilinear(image: &RgbImage, width: u32, height: u32) -> Result<RgbImage
         .resize(
             image,
             &mut resized,
-            &ResizeOptions::new()
-                .resize_alg(ResizeAlg::Convolution(FilterType::Bilinear))
-                .use_alpha(false),
+            &ResizeOptions::new().resize_alg(RESIZE).use_alpha(false),
         )
         .map_err(|error| anyhow::anyhow!("{error}"))?;
     Ok(resized)

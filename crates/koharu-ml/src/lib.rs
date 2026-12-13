@@ -75,7 +75,10 @@ pub async fn init_gpu() -> anyhow::Result<Device> {
     .await
 }
 
-async fn init_features(features: Vec<Feature>, preference: DevicePreference) -> anyhow::Result<Device> {
+async fn init_features(
+    features: Vec<Feature>,
+    preference: DevicePreference,
+) -> anyhow::Result<Device> {
     let device = READY
         .get_or_try_init(move || async move {
             let runtime = Runtime::discover_with(features.iter().copied(), preference)?;
