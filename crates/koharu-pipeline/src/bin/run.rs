@@ -6,17 +6,21 @@ use std::{
     time::{Duration, Instant},
 };
 
-use anyhow::{Context as _, Result};
+use anyhow::{Context as _, Result, bail, ensure};
 use clap::{Parser, ValueEnum};
 use koharu_config::Config;
 use koharu_pipeline::{
     Committer, DetectionModel, Flux2KleinConfig, InpaintingModel, KoharuLayoutRFDetrSeg2XLConfig,
     OcrModel, Operation, Pipeline, PipelineConfig, Progress, Request, RoremMixedConfig, Scope,
-    StageOutput, TranslationConfig,
+    Stage, StageOutput, TranslationConfig,
 };
 use koharu_renderer::{RasterOptions, Renderer};
-use koharu_scene::{AssetInput, AssetMetadata, AssetRole, At, PageDraft, Session};
+use koharu_scene::{
+    AssetInput, AssetMetadata, AssetRole, At, Geometry, PageDraft, RasterLayerKind, Session,
+    Snapshot, TextLayout, Typography,
+};
 use koharu_translator::{GenerationConfig, Language, ModelSelection, Provider, ProvidersConfig};
+use serde::Serialize;
 
 #[derive(Debug, Parser)]
 #[command(version, about = "Run Koharu's complete in-process pipeline")]
@@ -25,7 +29,13 @@ struct Arguments {
     input: PathBuf,
 
     #[arg(short, long, value_name = "OUTPUT")]
-    output: PathBuf,
+    output: Option<PathBuf>,
+
+    #[arg(long, value_name = "DIR")]
+    dump_dir: Option<PathBuf>,
+
+    #[arg(long, value_delimiter = ',')]
+    stages: Vec<Stage>,
 
     #[arg(long, value_enum, default_value = "koharu-layout-rfdetr-seg-2xl")]
     detection: DetectionChoice,
@@ -89,6 +99,48 @@ enum InpaintingChoice {
 }
 
 impl Arguments {
+    fn operation(&self) -> Operation {
+        if self.stages.is_empty() {
+            Operation::Full
+        } else {
+            Operation::Stages {
+                stages: self.stages.clone(),
+            }
+        }
+    }
+
+    fn validate(&self) -> Result<()> {
+        ensure!(
+            self.output.is_some() || self.dump_dir.is_some(),
+            "at least one of --output or --dump-dir must be provided"
+        );
+        if self.cpu {
+            let stages = if self.stages.is_empty() {
+                Stage::ALL.as_slice()
+            } else {
+                self.stages.as_slice()
+            };
+            if stages.contains(&Stage::Translation) {
+                bail!(
+                    "--cpu only supports Torch stages (local LLM translation requires a GPU runtime); \
+                     omit translation with --stages detection,ocr,inpainting"
+                );
+            }
+            if stages.contains(&Stage::Inpainting)
+                && matches!(
+                    self.inpainting,
+                    InpaintingChoice::Flux2Klein | InpaintingChoice::RoremMixed
+                )
+            {
+                bail!(
+                    "--cpu only supports Torch inpainting models (lama, aot-inpainting); \
+                     the selected diffusion model requires a GPU runtime"
+                );
+            }
+        }
+        Ok(())
+    }
+
     fn pipeline_config(&self) -> PipelineConfig {
         PipelineConfig {
             detection: match self.detection {
@@ -134,6 +186,7 @@ impl Arguments {
 #[tokio::main]
 async fn main() -> Result<()> {
     let arguments = Arguments::parse();
+    arguments.validate()?;
     let device = initialize_with_retry(arguments.cpu).await;
 
     let source = fs::read(&arguments.input)
@@ -185,7 +238,7 @@ async fn main() -> Result<()> {
         .execute_in_subprocess(
             snapshot,
             Request {
-                operation: Operation::Full,
+                operation: arguments.operation(),
                 scope: Scope::Pages(vec![page]),
                 progress: Some(Arc::new(|event| {
                     if let Progress::Finished { stage, elapsed, .. } = event {
@@ -200,21 +253,95 @@ async fn main() -> Result<()> {
     let report = release.result?;
     eprintln!("pipeline finished in {:.2}s", report.elapsed.as_secs_f64());
 
-    let renderer = Renderer::new()?;
-    let render_started = Instant::now();
     let snapshot = session.snapshot();
-    let frame = renderer.render(&snapshot, page).await?;
-    let raster = renderer.rasterize(&frame, RasterOptions::default()).await?;
-    let render_elapsed = render_started.elapsed();
-    raster
-        .image
-        .save(&arguments.output)
-        .with_context(|| format!("failed to write {}", arguments.output.display()))?;
-    eprintln!(
-        "rendered {} in {:.2}s",
-        arguments.output.display(),
-        render_elapsed.as_secs_f64()
-    );
+    if let Some(dump_dir) = arguments.dump_dir.as_deref() {
+        dump_page(&snapshot, page, dump_dir).await?;
+    }
+
+    if let Some(output) = arguments.output.as_deref() {
+        let renderer = Renderer::new()?;
+        let render_started = Instant::now();
+        let frame = renderer.render(&snapshot, page).await?;
+        let raster = renderer.rasterize(&frame, RasterOptions::default()).await?;
+        let render_elapsed = render_started.elapsed();
+        raster
+            .image
+            .save(output)
+            .with_context(|| format!("failed to write {}", output.display()))?;
+        eprintln!(
+            "rendered {} in {:.2}s",
+            output.display(),
+            render_elapsed.as_secs_f64()
+        );
+    }
+    Ok(())
+}
+
+#[derive(Serialize)]
+struct DumpedTextLayer {
+    id: String,
+    layout: TextLayout,
+    frame: Option<Geometry>,
+    source: Option<String>,
+    translation: Option<String>,
+    typography: Option<Typography>,
+}
+
+async fn dump_page(
+    snapshot: &Snapshot,
+    page: koharu_scene::EntityId,
+    dir: &std::path::Path,
+) -> Result<()> {
+    fs::create_dir_all(dir).with_context(|| format!("failed to create {}", dir.display()))?;
+
+    if let Some(mask) = snapshot.asset(page, &AssetRole::new("text-mask")?)? {
+        let bytes = snapshot.read_blob(mask.blob).await?;
+        fs::write(dir.join("text-mask.png"), &bytes)?;
+    }
+
+    let source_role = AssetRole::new("source")?;
+    let mut cleanup_bytes = None;
+    for entity in snapshot.descendants(page)? {
+        if entity
+            .component::<koharu_scene::RasterLayer>()?
+            .is_some_and(|layer| layer.kind == RasterLayerKind::Cleanup)
+            && let Some(asset) = snapshot.asset(entity.id(), &source_role)?
+        {
+            cleanup_bytes = Some(snapshot.read_blob(asset.blob).await?);
+            break;
+        }
+    }
+    if let Some(cleanup_bytes) = cleanup_bytes {
+        let out_path = dir.join("inpainted.png");
+        if let Some(source_asset) = snapshot.asset(page, &source_role)? {
+            let source_bytes = snapshot.read_blob(source_asset.blob).await?;
+            let mut base = image::load_from_memory(&source_bytes)?.to_rgba8();
+            let overlay = image::load_from_memory(&cleanup_bytes)?.to_rgba8();
+            image::imageops::overlay(&mut base, &overlay, 0, 0);
+            base.save(&out_path)?;
+        } else {
+            fs::write(&out_path, &cleanup_bytes)?;
+        }
+    }
+
+    let mut text_layers = Vec::new();
+    if let Some(group) = snapshot.page(page)?.text_group()? {
+        for layer in group.text_layers()? {
+            let content = layer.content()?;
+            text_layers.push(DumpedTextLayer {
+                id: layer.id().to_string(),
+                layout: layer.layout()?,
+                frame: layer.frame()?,
+                source: content.source()?.map(|text| text.text.value),
+                translation: content.translation()?.map(|text| text.text.value),
+                typography: layer.typography()?,
+            });
+        }
+    }
+    fs::write(
+        dir.join("page.json"),
+        serde_json::to_string_pretty(&text_layers)?,
+    )?;
     Ok(())
 }
 
@@ -283,5 +410,32 @@ mod tests {
             arguments.pipeline_config().inpainting,
             InpaintingModel::Flux2Klein(_)
         ));
+    }
+
+    #[test]
+    fn cpu_validation_accepts_torch_stages_and_rejects_translation() {
+        let valid = Arguments::try_parse_from([
+            "run",
+            "--input",
+            "input.png",
+            "--dump-dir",
+            "out",
+            "--stages",
+            "detection,inpainting",
+            "--cpu",
+        ])
+        .unwrap();
+        assert!(valid.validate().is_ok());
+
+        let invalid = Arguments::try_parse_from([
+            "run",
+            "--input",
+            "input.png",
+            "--dump-dir",
+            "out",
+            "--cpu",
+        ])
+        .unwrap();
+        assert!(invalid.validate().is_err());
     }
 }

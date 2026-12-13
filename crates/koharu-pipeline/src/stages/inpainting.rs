@@ -566,11 +566,27 @@ fn inpaint_tiled(
         text_mask.dimensions()
     );
 
+    let debug_telemetry = tracing::enabled!(tracing::Level::DEBUG);
+    let masked_pixels = if debug_telemetry {
+        count_masked_pixels(mask)
+    } else {
+        0
+    };
+
     let mut output = image.to_rgb8();
     let mut pending_mask = mask.clone();
     fill_uniform_regions(&mut output, &mut pending_mask, text_mask, flat_fill_regions);
     let (component_labels, tiles) = inpaint_tiles(&pending_mask);
-    for tile in &tiles {
+    if debug_telemetry {
+        let remaining_masked_pixels = count_masked_pixels(&pending_mask);
+        tracing::debug!(
+            masked_pixels,
+            remaining_masked_pixels,
+            tile_count = tiles.len(),
+            "inpaint_tiled summary"
+        );
+    }
+    for (tile_index, tile) in tiles.iter().enumerate() {
         let [left, top, right, bottom] = tile.crop;
         let crop_width = right - left;
         let crop_height = bottom - top;
@@ -578,7 +594,17 @@ fn inpaint_tiled(
             image::imageops::crop_imm(&output, left, top, crop_width, crop_height).to_image();
         let crop_mask = crop_tile_mask(&pending_mask, tile);
 
+        let started = debug_telemetry.then(std::time::Instant::now);
         let generated = inference(&DynamicImage::ImageRgb8(crop_image), &crop_mask)?;
+        if let Some(started) = started {
+            tracing::debug!(
+                tile_index,
+                crop_width,
+                crop_height,
+                elapsed_ms = started.elapsed().as_secs_f64() * 1000.0,
+                "inpaint_tiled tile"
+            );
+        }
         let generated = if generated.dimensions() == (crop_width, crop_height) {
             generated.to_rgb8()
         } else {
@@ -593,6 +619,10 @@ fn inpaint_tiled(
         composite_generated(&mut output, &component_labels, tile, &generated);
     }
     Ok(DynamicImage::ImageRgb8(output))
+}
+
+fn count_masked_pixels(mask: &GrayImage) -> usize {
+    mask.as_raw().iter().filter(|&&value| value != 0).count()
 }
 
 fn fill_uniform_regions(

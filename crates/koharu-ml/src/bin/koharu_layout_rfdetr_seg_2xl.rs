@@ -1,7 +1,10 @@
-use std::path::{Path, PathBuf};
+use std::{
+    path::{Path, PathBuf},
+    time::Instant,
+};
 
 use ab_glyph::FontArc;
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, ensure};
 use clap::Parser;
 use image::{Rgba, RgbaImage};
 use imageproc::{
@@ -42,12 +45,17 @@ struct Cli {
 
     #[arg(long, default_value_t = false)]
     cpu: bool,
+
+    /// Warm up once and run this many measured inferences, reporting timings to stderr.
+    #[arg(long, default_value_t = 1)]
+    repeat: usize,
 }
 
 #[tokio::main]
 async fn main() -> Result<()> {
     tracing_subscriber::fmt::init();
     let cli = Cli::parse();
+    ensure!(cli.repeat >= 1, "--repeat must be at least 1");
     let image = image::open(&cli.input)?;
 
     let device = if cli.cpu {
@@ -69,7 +77,26 @@ async fn main() -> Result<()> {
     if let Some(threshold) = cli.panel_threshold {
         thresholds.panel = threshold;
     }
-    let detections = model.inference_with_thresholds(&image, thresholds)?;
+    let detections = if cli.repeat == 1 {
+        model.inference_with_thresholds(&image, thresholds)?
+    } else {
+        // Warm up outside the measured region before timing repeated runs.
+        let _ = model.inference_with_thresholds(&image, thresholds)?;
+        let mut samples = Vec::with_capacity(cli.repeat);
+        let mut last = None;
+        for iteration in 0..cli.repeat {
+            let started = Instant::now();
+            let result = model.inference_with_thresholds(&image, thresholds)?;
+            let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
+            eprintln!("run {}/{}: {:.2} ms", iteration + 1, cli.repeat, elapsed_ms);
+            samples.push(elapsed_ms);
+            last = Some(result);
+        }
+        samples.sort_by(f64::total_cmp);
+        let median = samples[samples.len() / 2];
+        eprintln!("median ({} runs): {:.2} ms", cli.repeat, median);
+        last.expect("repeat >= 1 guarantees at least one result")
+    };
 
     if let Some(path) = cli.annotated_output.as_deref() {
         let font_path = cli
