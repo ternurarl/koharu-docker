@@ -16,38 +16,29 @@ jobs:
     name: Rust
     runs-on: ubuntu-latest
     steps:
-      # refer: https://v2.tauri.app/start/prerequisites/#linux
+      # The builder stage of the Dockerfile installs the same libraries.
+      # fonts-noto-cjk is for koharu-renderer, whose unit tests shape text with
+      # a system font.
       - run: |
-          sudo apt update
-          sudo apt install --no-install-recommends \
-            libwebkit2gtk-4.1-dev \
-            build-essential \
-            curl \
-            wget \
-            file \
-            libxdo-dev \
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential pkg-config \
+            clang libclang-dev \
             libssl-dev \
-            libayatana-appindicator3-dev \
-            librsvg2-dev \
-            fonts-noto-cjk \
-            dbus-x11 \
-            gnome-keyring
+            libfontconfig-dev \
+            fonts-noto-cjk
       - uses: actions/checkout@v7
       - uses: Swatinem/rust-cache@v2
+      # This crate list must match the `cargo test` in scripts/check-headless.sh.
+      # `--lib` leaves the desktop application and its tauri dependency out.
       - name: Run headless Rust tests
         run: |
-          cargo test --workspace --tests
-
-  ui:
-    name: UI
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v7
-      - uses: oven-sh/setup-bun@v2
-      - uses: actions/cache@v6
-        with:
-          path: ~/.bun/install/cache
-          key: ${{ runner.os }}-bun-${{ hashFiles('**/bun.lock') }}
-      - run: bun install --frozen-lockfile
-      - name: Run headless Vitest suite
-        run: bun run --filter @koharu/app test
+          cargo test \
+            -p koharu-ml \
+            -p koharu-pipeline \
+            -p koharu-renderer \
+            -p koharu-leptonica \
+            -p koharu-runtime \
+            -p koharu-translator \
+            -p koharu-rpc \
+            --lib

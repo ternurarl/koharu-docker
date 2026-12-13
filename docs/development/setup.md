@@ -33,7 +33,7 @@ bun run build
 cargo build -p koharu-pipeline --release --bin pipeline-task
 ```
 
-The repository build script uses `tauri build --no-bundle`; the executable is written under `target/release`. Keep `pipeline-task` beside the `koharu` executable so pipeline jobs can spawn the task subprocess. Installer packaging is performed by the release workflow.
+The repository build script uses `tauri build --no-bundle`; the executable is written under `target/release`. Keep `pipeline-task` beside the `koharu` executable so pipeline jobs can spawn the task subprocess. This repository has no installer packaging workflow.
 
 To build the Tauri-free headless HTTP server instead:
 
