@@ -12,9 +12,9 @@ async fn main() -> Result<()> {
         .join("ocr")
         .join("title.png");
 
-    koharu_ml::init().await?;
+    let device = koharu_ml::init().await?;
     let image = image::open(&input)?;
-    let model = BaberuOcr::load(koharu_ml::Device::default()).await?;
+    let model = BaberuOcr::load(device).await?;
 
     let warmup = model.inference(&image)?;
     assert_eq!(warmup, "対策委員会です！");

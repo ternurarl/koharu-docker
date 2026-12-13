@@ -52,8 +52,15 @@ async fn main() -> Result<()> {
     let image = image::open(cli.input)?;
     let mask = image::open(cli.mask)?.to_luma8();
 
-    koharu_ml::init().await?;
-    let model = RoremMixed::load(koharu_ml::device(cli.cpu)).await?;
+    // Diffusion has no CPU-only runtime package; initialize the diffusion
+    // runtime and select CPU execution when requested.
+    let device = koharu_ml::init_gpu().await?;
+    let device = if cli.cpu {
+        koharu_ml::Device::cpu()
+    } else {
+        device
+    };
+    let model = RoremMixed::load(device).await?;
     let output = model.inference(
         &image,
         &mask,

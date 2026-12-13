@@ -43,7 +43,7 @@ static READY: OnceCell<Device> = OnceCell::const_new();
 /// again. Retry timing belongs to the application bootstrap rather than this
 /// deterministic, single-attempt API.
 #[tracing::instrument(skip_all)]
-pub async fn init() -> anyhow::Result<()> {
+pub async fn init() -> anyhow::Result<Device> {
     init_features(
         vec![Feature::Torch, Feature::Llama, Feature::Diffusion],
         DevicePreference::Any,
@@ -60,14 +60,14 @@ pub async fn init() -> anyhow::Result<()> {
 /// accelerator build of LibTorch, whose CPU operators run without MKL, oneDNN
 /// and OpenMP.
 #[tracing::instrument(skip_all)]
-pub async fn init_cpu() -> anyhow::Result<()> {
+pub async fn init_cpu() -> anyhow::Result<Device> {
     init_features(vec![Feature::Torch], DevicePreference::Cpu).await
 }
 
 /// Initializes Torch + stable-diffusion for iGPU inpainting, skipping
 /// llama.cpp (translation is remote).
 #[tracing::instrument(skip_all)]
-pub async fn init_gpu() -> anyhow::Result<()> {
+pub async fn init_gpu() -> anyhow::Result<Device> {
     init_features(
         vec![Feature::Torch, Feature::Diffusion],
         DevicePreference::Any,
@@ -75,8 +75,8 @@ pub async fn init_gpu() -> anyhow::Result<()> {
     .await
 }
 
-async fn init_features(features: Vec<Feature>, preference: DevicePreference) -> anyhow::Result<()> {
-    READY
+async fn init_features(features: Vec<Feature>, preference: DevicePreference) -> anyhow::Result<Device> {
+    let device = READY
         .get_or_try_init(move || async move {
             let runtime = Runtime::discover_with(features.iter().copied(), preference)?;
             let device = runtime
@@ -123,16 +123,19 @@ async fn init_features(features: Vec<Feature>, preference: DevicePreference) -> 
             }
             Ok::<Device, anyhow::Error>(device)
         })
-        .await?;
-    Ok(())
+        .await?
+        .clone();
+    Ok(device)
+}
+
+pub(crate) fn initialized_device() -> Option<&'static Device> {
+    READY.get()
 }
 
 /// Returns the runtime-owned device selected for every model backend.
 #[must_use]
-pub fn device(cpu: bool) -> Device {
-    if cpu {
-        Device::cpu()
-    } else if let Some(device) = READY.get() {
+pub fn device() -> Device {
+    if let Some(device) = READY.get() {
         device.clone()
     } else if let Some(device) = Hardware::discover().device() {
         device.clone()

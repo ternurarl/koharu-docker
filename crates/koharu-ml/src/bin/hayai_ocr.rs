@@ -20,8 +20,12 @@ async fn main() -> Result<()> {
     let cli = Cli::parse();
     let image = image::open(cli.input)?;
 
-    koharu_ml::init().await?;
-    let model = HayaiOcr::load(koharu_ml::device(cli.cpu)).await?;
+    let device = if cli.cpu {
+        koharu_ml::init_cpu().await?
+    } else {
+        koharu_ml::init().await?
+    };
+    let model = HayaiOcr::load(device).await?;
     println!(
         "{}",
         model.inference(std::slice::from_ref(&image))?.join(

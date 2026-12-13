@@ -30,20 +30,19 @@ pub async fn serve(host: &str, port: u16, data: Option<PathBuf>, cpu: bool, gpu:
     // data directory so it can be persisted as a volume.
     koharu_runtime::Store::configure(data_dir.join("packages"))?;
 
-    if cpu {
+    let device = if cpu {
         koharu_ml::init_cpu()
             .await
-            .context("failed to initialize the CPU ML runtime")?;
+            .context("failed to initialize the CPU ML runtime")?
     } else if gpu {
         koharu_ml::init_gpu()
             .await
-            .context("failed to initialize the GPU ML runtime")?;
+            .context("failed to initialize the GPU ML runtime")?
     } else {
         koharu_ml::init()
             .await
-            .context("failed to initialize the ML runtime")?;
-    }
-    let device = koharu_ml::device(cpu);
+            .context("failed to initialize the ML runtime")?
+    };
 
     tracing::info!(
         data_dir = %data_dir.display(),

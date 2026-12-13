@@ -237,12 +237,11 @@ async fn run_assignment(
     // The child initializes the same runtimes the parent did. A CPU-only parent
     // has no llama.cpp or stable-diffusion.cpp, and retrying their init here
     // would fail the task on a machine that has no GPU.
-    match assignment.runtime {
+    let device = match assignment.runtime {
         WorkerRuntime::Cpu => koharu_ml::init_cpu().await?,
         WorkerRuntime::Gpu => koharu_ml::init_gpu().await?,
         WorkerRuntime::Full => koharu_ml::init().await?,
-    }
-    let device = koharu_ml::device(matches!(assignment.runtime, WorkerRuntime::Cpu));
+    };
     let pipeline = Pipeline::from_config(
         crate::PipelineConfig::load()?,
         koharu_translator::ProvidersConfig::load()?,

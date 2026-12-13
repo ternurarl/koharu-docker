@@ -134,7 +134,7 @@ impl Arguments {
 #[tokio::main]
 async fn main() -> Result<()> {
     let arguments = Arguments::parse();
-    initialize_with_retry().await;
+    let device = initialize_with_retry(arguments.cpu).await;
 
     let source = fs::read(&arguments.input)
         .with_context(|| format!("failed to read {}", arguments.input.display()))?;
@@ -174,7 +174,6 @@ async fn main() -> Result<()> {
     session.commit(patch).await?;
     let page = page.expect("page ID is assigned by the edit");
 
-    let device = koharu_ml::device(arguments.cpu);
     let pipeline = Pipeline::from_config(
         Config::memory(arguments.pipeline_config()),
         Config::memory(ProvidersConfig::default()),
@@ -219,13 +218,18 @@ async fn main() -> Result<()> {
     Ok(())
 }
 
-async fn initialize_with_retry() {
+async fn initialize_with_retry(cpu: bool) -> koharu_ml::Device {
     let mut delay = Duration::from_secs(1);
     let mut attempt = 0_u64;
     loop {
         attempt += 1;
-        match koharu_ml::init().await {
-            Ok(()) => return,
+        let result = if cpu {
+            koharu_ml::init_cpu().await
+        } else {
+            koharu_ml::init().await
+        };
+        match result {
+            Ok(device) => return device,
             Err(error) => {
                 let jitter = Duration::from_millis((attempt.wrapping_mul(137)) % 251);
                 let wait = delay + jitter;

@@ -50,8 +50,12 @@ async fn main() -> Result<()> {
     let cli = Cli::parse();
     let image = image::open(&cli.input)?;
 
-    koharu_ml::init().await?;
-    let model = KoharuLayoutRFDetrSeg2XL::load(koharu_ml::device(cli.cpu)).await?;
+    let device = if cli.cpu {
+        koharu_ml::init_cpu().await?
+    } else {
+        koharu_ml::init().await?
+    };
+    let model = KoharuLayoutRFDetrSeg2XL::load(device).await?;
     let mut thresholds = model.recommended_thresholds();
     if let Some(threshold) = cli.text_threshold {
         thresholds.text = threshold;

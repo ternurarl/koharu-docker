@@ -32,8 +32,12 @@ async fn main() -> Result<()> {
     tracing_subscriber::fmt::init();
     let cli = Cli::parse();
 
-    koharu_ml::init().await?;
-    let model = ComicLayoutYolo26sSegmenter::load(koharu_ml::device(cli.cpu)).await?;
+    let device = if cli.cpu {
+        koharu_ml::init_cpu().await?
+    } else {
+        koharu_ml::init().await?
+    };
+    let model = ComicLayoutYolo26sSegmenter::load(device).await?;
     if cli.input.is_dir() {
         process_directory(&cli, &model)?;
     } else {

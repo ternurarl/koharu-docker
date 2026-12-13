@@ -12,9 +12,9 @@ async fn main() -> Result<()> {
         .join("ocr")
         .join("title.png");
 
-    koharu_ml::init().await?;
+    let device = koharu_ml::init().await?;
     let image = image::open(&input)?;
-    let model = HayaiOcr::load(koharu_ml::Device::default()).await?;
+    let model = HayaiOcr::load(device).await?;
 
     let warmup = model.inference(std::slice::from_ref(&image))?.remove(0);
     assert_eq!(warmup, "対策委員会です!");

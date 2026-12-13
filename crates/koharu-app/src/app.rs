@@ -16,10 +16,10 @@ use crate::commands::{
 };
 
 pub(crate) async fn initialize(handle: AppHandle<Cef>) -> Result<()> {
-    koharu_ml::init()
+    let device = koharu_ml::init()
         .await
         .context("failed to initialize the ML runtime")?;
-    let pipeline = koharu_pipeline::Pipeline::load(koharu_ml::device(false))?;
+    let pipeline = koharu_pipeline::Pipeline::load(device)?;
     handle.manage(pipeline.clone());
 
     let mut resources = pipeline.subscribe_resources();

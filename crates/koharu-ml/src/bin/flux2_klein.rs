@@ -47,13 +47,20 @@ async fn main() -> Result<()> {
     let mask = cli.mask.as_ref().map(image::open).transpose()?;
     let reference = cli.reference.as_ref().map(image::open).transpose()?;
 
-    koharu_ml::init().await?;
+    // Diffusion has no CPU-only runtime package; initialize the diffusion
+    // runtime and select CPU execution when requested.
+    let device = koharu_ml::init_gpu().await?;
+    let device = if cli.cpu {
+        koharu_ml::Device::cpu()
+    } else {
+        device
+    };
 
     let output = if let Some(mask) = mask.as_ref() {
         let input = input
             .as_ref()
             .context("--input is required when --mask is provided")?;
-        let pipeline = Flux2KleinInpaint::load(koharu_ml::device(cli.cpu)).await?;
+        let pipeline = Flux2KleinInpaint::load(device).await?;
         let options = Flux2KleinInpaintOptions {
             num_inference_steps: cli.steps,
             strength: cli.strength,
@@ -62,7 +69,7 @@ async fn main() -> Result<()> {
         };
         pipeline.inference(&cli.prompt, input, reference.as_ref(), mask, &options)?
     } else {
-        let pipeline = Flux2Klein::load(koharu_ml::device(cli.cpu)).await?;
+        let pipeline = Flux2Klein::load(device).await?;
         let options = Flux2KleinOptions {
             num_inference_steps: i32::try_from(cli.steps)?,
             seed: cli.seed,

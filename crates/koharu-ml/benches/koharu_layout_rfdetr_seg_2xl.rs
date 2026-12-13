@@ -9,9 +9,9 @@ async fn main() -> Result<()> {
     let input =
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("benches/fixtures/object_detection/1.jpg");
 
-    koharu_ml::init().await?;
+    let device = koharu_ml::init().await?;
     let image = image::open(input)?;
-    let model = KoharuLayoutRFDetrSeg2XL::load(koharu_ml::Device::default()).await?;
+    let model = KoharuLayoutRFDetrSeg2XL::load(device).await?;
 
     let warmup = model.inference(&image)?;
     black_box(warmup);

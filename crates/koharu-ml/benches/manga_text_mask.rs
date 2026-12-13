@@ -12,10 +12,10 @@ async fn main() -> Result<()> {
         .join("object_detection")
         .join("1.jpg");
 
-    koharu_ml::init().await?;
+    let device = koharu_ml::init().await?;
 
     let image = image::open(input)?;
-    let model = MangaTextMaskGenerator::load(koharu_ml::Device::default()).await?;
+    let model = MangaTextMaskGenerator::load(device).await?;
 
     model.inference(&image)?;
 

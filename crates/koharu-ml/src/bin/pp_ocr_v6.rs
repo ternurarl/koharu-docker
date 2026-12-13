@@ -53,8 +53,11 @@ async fn main() -> Result<()> {
     tracing_subscriber::fmt::init();
     let cli = Cli::parse();
 
-    koharu_ml::init().await?;
-    let device = koharu_ml::device(cli.cpu);
+    let device = if cli.cpu {
+        koharu_ml::init_cpu().await?
+    } else {
+        koharu_ml::init().await?
+    };
     match cli.command {
         Command::Det(args) => detect(args, device).await,
         Command::Rec(args) => recognize(args, device).await,

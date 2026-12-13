@@ -36,8 +36,12 @@ async fn main() -> Result<()> {
     let cli = Cli::parse();
     let image = image::open(&cli.input)?;
 
-    koharu_ml::init().await?;
-    let model = Yolo11nSpeechBubbleSegmenter::load(koharu_ml::device(cli.cpu)).await?;
+    let device = if cli.cpu {
+        koharu_ml::init_cpu().await?
+    } else {
+        koharu_ml::init().await?
+    };
+    let model = Yolo11nSpeechBubbleSegmenter::load(device).await?;
     let result = match (cli.confidence_threshold, cli.nms_threshold) {
         (None, None) => model.inference(&image)?,
         (confidence, nms) => model.inference_with_thresholds(

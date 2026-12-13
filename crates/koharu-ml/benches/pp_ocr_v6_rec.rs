@@ -12,10 +12,10 @@ async fn main() -> Result<()> {
         .join("ocr")
         .join("title.png");
 
-    koharu_ml::init().await?;
+    let device = koharu_ml::init().await?;
 
     let image = image::open(&input)?;
-    let model = PPOCRV6MediumRec::load(koharu_ml::Device::default()).await?;
+    let model = PPOCRV6MediumRec::load(device).await?;
 
     black_box(model.inference(&image)?);
 

@@ -78,19 +78,13 @@ impl PPOCRV6MediumRec {
 
 #[cfg(test)]
 mod tests {
-    use koharu_runtime::{Feature, Runtime};
-
     use super::*;
 
     #[tokio::test]
     #[ignore = "downloads the checkpoint and LibTorch runtime"]
     async fn loads_medium_recognizer_checkpoint() {
-        Runtime::discover([Feature::Torch])
-            .unwrap()
-            .initialize()
-            .await
-            .unwrap();
-        let model = PPOCRV6MediumRec::load(crate::Device::cpu()).await.unwrap();
+        let device = crate::init_cpu().await.unwrap();
+        let model = PPOCRV6MediumRec::load(device).await.unwrap();
         model.inference(&DynamicImage::new_rgb8(128, 32)).unwrap();
     }
 }

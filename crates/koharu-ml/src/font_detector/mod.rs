@@ -75,8 +75,8 @@ mod tests {
     #[tokio::test]
     #[ignore = "downloads the checkpoint and requires the LibTorch runtime"]
     async fn checkpoint_matches_upstream_structured_output() -> anyhow::Result<()> {
-        crate::init().await?;
-        let model = FontDetector::load(crate::Device::cpu()).await?;
+        let device = crate::init_cpu().await?;
+        let model = FontDetector::load(device).await?;
         let input =
             PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("benches/fixtures/ocr/title.png");
         let predictions = model.inference(&[image::open(input)?], 3)?;

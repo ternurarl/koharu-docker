@@ -9,7 +9,10 @@ pub(crate) trait TryIntoDevice<T> {
 impl TryIntoDevice<koharu_torch::Device> for Device {
     fn try_into_device(self) -> Result<koharu_torch::Device> {
         match &self.backend {
-            Backend::Cpu => Ok(koharu_torch::Device::Cpu),
+            Backend::Cpu => {
+                validate_torch_cpu_device(crate::initialized_device().map(|d| &d.backend))?;
+                Ok(koharu_torch::Device::Cpu)
+            }
             Backend::Cuda | Backend::Rocm => {
                 // PyTorch's cuDNN switch controls MIOpen on ROCm. MIOpen is not reliable
                 // on Windows and causes runtime issues, so disable it there.
@@ -71,5 +74,42 @@ pub(crate) fn set_precision(var_store: &mut nn::VarStore) {
         var_store.bfloat16();
     } else {
         var_store.float();
+    }
+}
+
+fn validate_torch_cpu_device(initialized: Option<&Backend>) -> Result<()> {
+    if let Some(backend) = initialized
+        && matches!(backend, Backend::Cuda | Backend::Rocm)
+    {
+        bail!(
+            "cannot run Torch on CPU after initializing {backend} Torch \
+             (accelerator builds disable MKL, oneDNN, and OpenMP); \
+             call koharu_ml::init_cpu() instead"
+        );
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::validate_torch_cpu_device;
+    use koharu_runtime::Backend;
+
+    #[test]
+    fn cpu_execution_rejects_accelerator_torch_init() {
+        for backend in [Backend::Cuda, Backend::Rocm] {
+            let error = validate_torch_cpu_device(Some(&backend)).unwrap_err();
+            assert!(
+                error.to_string().contains("koharu_ml::init_cpu()"),
+                "error for {backend} should name koharu_ml::init_cpu(): {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn cpu_execution_allows_cpu_vulkan_or_uninitialized() {
+        assert!(validate_torch_cpu_device(None).is_ok());
+        assert!(validate_torch_cpu_device(Some(&Backend::Cpu)).is_ok());
+        assert!(validate_torch_cpu_device(Some(&Backend::Vulkan)).is_ok());
     }
 }

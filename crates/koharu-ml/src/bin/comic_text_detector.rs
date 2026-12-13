@@ -33,9 +33,13 @@ async fn main() -> Result<()> {
     let cli = Cli::parse();
     let image = image::open(&cli.input)?;
 
-    koharu_ml::init().await?;
+    let device = if cli.cpu {
+        koharu_ml::init_cpu().await?
+    } else {
+        koharu_ml::init().await?
+    };
 
-    let model = ComicTextDetector::load(koharu_ml::device(cli.cpu)).await?;
+    let model = ComicTextDetector::load(device).await?;
     let (mask, text_blocks) = model.inference(&image)?;
 
     if let Some(path) = cli.annotated_output {

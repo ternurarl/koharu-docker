@@ -48,9 +48,11 @@ async fn main() -> Result<()> {
         .provider
         .parse::<Provider>()
         .with_context(|| format!("unknown translation provider '{}'", args.provider))?;
-    if provider == Provider::Local {
-        koharu_ml::init().await?;
-    }
+    let initialized = if provider == Provider::Local {
+        Some(koharu_ml::init().await?)
+    } else {
+        None
+    };
     let secrets = credentials(&args, provider)?;
 
     let mut providers = ProvidersConfig::default();
@@ -77,8 +79,12 @@ async fn main() -> Result<()> {
     {
         anyhow::bail!("--model is required for {provider}");
     }
-    let translator =
-        Translator::from_config(koharu_ml::device(args.cpu), Config::memory(providers))?;
+    let device = if args.cpu {
+        koharu_ml::Device::cpu()
+    } else {
+        initialized.unwrap_or_else(koharu_ml::Device::cpu)
+    };
+    let translator = Translator::from_config(device, Config::memory(providers))?;
     let selection = ModelSelection {
         provider,
         model,

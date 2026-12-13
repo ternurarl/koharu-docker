@@ -91,12 +91,12 @@ mod tests {
     #[tokio::test]
     #[ignore = "downloads the checkpoint and requires the LibTorch runtime"]
     async fn checkpoint_matches_ultralytics_structured_output() -> Result<()> {
-        crate::init().await?;
+        let device = crate::init_cpu().await?;
         let image = image::open(
             PathBuf::from(env!("CARGO_MANIFEST_DIR"))
                 .join("benches/fixtures/object_detection/1.jpg"),
         )?;
-        let model = Yolo11nSpeechBubbleSegmenter::load(crate::Device::cpu()).await?;
+        let model = Yolo11nSpeechBubbleSegmenter::load(device).await?;
         let result = model.inference(&image)?;
 
         // Ultralytics 8.3.227, `imgsz=1600`, `retina_masks=True`, CPU.
