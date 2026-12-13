@@ -18,16 +18,16 @@ Appearance is interface-only. It does not change page rendering or translation o
 
 Select the active model for detection, OCR, and inpainting. Model-specific fields appear with the processor that owns them:
 
-- detection text, bubble, and panel thresholds;
+- detection text, bubble, and panel thresholds (with `onomatopoeia_threshold` also configurable in `config.toml`);
 - generative inpainting positive and negative prompts.
 
 Processor profiles are retained independently when you switch models.
 
 ## Providers
 
-Configure Local, Atlas Cloud, OpenAI, Gemini, Claude, DeepSeek, OpenAI-compatible, OpenRouter, LM Studio, DeepL, Google Cloud Translation, and Caiyun connections.
+Configure Local, OpenAI, Gemini, Claude, Grok, MiniMax, DeepSeek, OpenAI-compatible, OpenRouter, LM Studio, DeepL, Google Cloud Translation, and Caiyun connections.
 
-Credentials are stored in the operating system credential service. Provider URLs and non-secret options are stored in the shared configuration file. Changing a provider causes the model picker to refresh its catalog.
+In the desktop application, credentials are stored in the operating system credential service. In the headless server (`koharu-rpc`), `deepseek` and `openai-compatible` credentials are held in process memory per task only (never persisted to disk or keyring), while other hosted providers use the OS credential service. Provider URLs and non-secret options are stored in the shared configuration file. Changing a provider causes the model picker to refresh its catalog.
 
 ## Translation
 
@@ -38,7 +38,7 @@ Credentials are stored in the operating system credential service. Provider URLs
 - temperature, top P, top K, and min P;
 - repeat, frequency, and presence penalties;
 - maximum tokens;
-- thinking mode;
+- reasoning / thinking mode;
 - vision input when the selected model supports source-page images.
 
 The processing selector exposes the most frequently changed model and output fields without opening the full settings page.
@@ -55,7 +55,7 @@ Assign one character to Select, Text, Brush, Eraser, Color picker, Remove, Pan, 
 
 ## Storage
 
-Pipeline, provider, translation, typesetting, and agent configuration use sections of:
+Pipeline, provider, translation, typesetting, agent, and `http` configuration use sections of:
 
 ```text
 ~/.koharu/config.toml

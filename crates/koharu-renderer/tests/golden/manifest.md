@@ -7,7 +7,7 @@
 - **唯一允许的生成命令**(在仓库根目录执行):
 
   ```text
-  PATH=/tmp/fakebin:$PATH cargo test -p koharu-renderer --test golden_capture -- --ignored
+  cargo test -p koharu-renderer --test golden_capture -- --ignored
   ```
 
 - 采集参数:`Renderer::render` + `Renderer::rasterize(RasterOptions::default())`
@@ -53,7 +53,7 @@
 构造:
 - 页 128×128;source 为 128×128 棋盘格 PNG:4×4 格网、每格 32 px,
   格 `(cx+cy)` 为偶数 `[20,20,20,255]`(深)、奇数 `[235,235,235,255]`(浅)。
-- Embedded 图像层:裸子实体(非 RasterLayer/TextLayout/Region,故走 renderer.rs:728-750
+- Embedded 图像层:裸子实体(非 RasterLayer/TextLayout/Region,故走 renderer.rs:747-766
   的 Geometry+asset 分支,`ImageKind::Embedded`),`Geometry::rectangle(32,32,64,64)`,
   asset 为 16×16 渐变 PNG:`[x*16, y*16, 128, 255]`(x,y ∈ [0,16)),
   即 16×16 拉伸到 64×64 → 4× 缩放采样。

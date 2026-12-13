@@ -9,7 +9,7 @@ Start with the exact error shown in the startup view, activity center, or dialog
 
 ## Koharu does not finish starting
 
-The native runtime initializes before the project browser becomes interactive. On first launch, confirm that GitHub release assets are reachable and let active downloads finish.
+The native runtime initializes before the project browser becomes interactive. On first launch, confirm that GitHub release assets, PyPI (for CUDA runtime packages), and AMD's ROCm repository (`stable.repo.amd.com`, for ROCm runtime packages) are reachable and let active downloads finish.
 
 If startup fails repeatedly:
 
@@ -26,11 +26,11 @@ Confirm access to the model's Hugging Face repository and sufficient cache disk 
 
 Retry the same model once. If it fails at the same file, report the repository, filename, and full error rather than only “download failed.”
 
-## Koharu falls back to CPU
+## Startup fails without a supported GPU (or runs Torch on CPU)
 
-Koharu uses Metal on Apple silicon, then tries CUDA, ROCm/HIP, and Vulkan where supported. A detected GPU still needs a compatible driver and runtime package. Check the resource monitor and startup logs for the backend actually selected.
+Koharu prioritizes Metal and discrete CUDA GPUs, then discrete ROCm, integrated CUDA/ROCm, and Vulkan. A detected GPU still needs a compatible driver and runtime package. Check the resource monitor and startup logs for the backend actually selected.
 
-CPU fallback is expected when no complete accelerator path is usable.
+The full desktop runtime requires a supported GPU because `llama.cpp` and `stable-diffusion.cpp` do not ship CPU-only packages; without a usable accelerator, desktop startup exits with a device-discovery error. On Vulkan-only hosts, Torch runs on CPU while `llama.cpp` and `stable-diffusion.cpp` use Vulkan. CPU-only execution is available in the headless server via `--headless --cpu` for Torch-only stages with remote translation.
 
 ## Detection or OCR is poor
 
@@ -77,4 +77,4 @@ $env:RUST_LOG='debug'
 koharu.exe
 ```
 
-Remove credentials and private page text before sharing logs. Report issues on [GitHub](https://github.com/mayocream/koharu/issues) or ask for help on [Discord](https://discord.gg/mHvHkxGnUY).
+Remove credentials and private page text before sharing logs. Report issues on [GitHub](https://github.com/koharu-rs/koharu/issues) or ask for help on [Discord](https://discord.gg/mHvHkxGnUY).

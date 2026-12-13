@@ -17,13 +17,13 @@ On Windows, you can also install the published package with WinGet:
 winget install --id mayocream.koharu
 ```
 
-Linux packages may require the WebKit and desktop libraries normally used by Tauri applications. Prefer the package produced for your distribution when one is available.
+Linux packages target `.deb` and `.rpm` and use embedded CEF with GTK desktop libraries (`libgtk-3`, AppIndicator, and `librsvg2`; WebKitGTK is not required). Prefer the package produced for your distribution when one is available.
 
 ## First launch
 
 Koharu opens a project browser after the native runtime is ready. The first launch can take longer because Koharu may need to download native runtime packages. Individual model files are resolved when the selected model is first used.
 
-Downloads require access to GitHub release assets and, for model weights, Hugging Face. Progress appears in the activity center. Do not close the application while a package is being published to the local cache.
+Downloads require access to GitHub release assets, PyPI (for CUDA runtime packages), AMD's ROCm repository (`stable.repo.amd.com`, for ROCm runtime packages), and, for model weights, Hugging Face. Progress appears in the activity center. Do not close the application while a package is being published to the local cache.
 
 ## Updates
 

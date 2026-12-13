@@ -16,17 +16,17 @@ description: 各設定ページと保存動作のリファレンスです。
 
 ## パイプライン
 
-検出、OCR、インペイントのモデルを選びます。モデル所有の設定として、検出の文字・吹き出し・コマしきい値、生成インペイントの正・負プロンプトが表示されます。モデルを切り替えても各プロファイルは独立して保持されます。
+検出、OCR、インペイントのモデルを選びます。モデル所有の設定として、検出の文字・吹き出し・コマしきい値（`onomatopoeia_threshold` も `config.toml` で設定可能）、生成インペイントの正・負プロンプトが表示されます。モデルを切り替えても各プロファイルは独立して保持されます。
 
 ## プロバイダー
 
-Local、Atlas Cloud、OpenAI、Gemini、Claude、DeepSeek、OpenAI-compatible、OpenRouter、LM Studio、DeepL、Google Cloud Translation、Caiyun を設定します。
+Local、OpenAI、Gemini、Claude、Grok、MiniMax、DeepSeek、OpenAI-compatible、OpenRouter、LM Studio、DeepL、Google Cloud Translation、Caiyun を設定します。
 
-認証情報は OS の資格情報サービスへ、URL と非秘密設定は共通設定ファイルへ保存されます。変更後はモデルカタログを更新します。
+デスクトップ版では認証情報は OS の資格情報サービスへ保存されます。ヘッドレスサーバー（`koharu-rpc`）では `deepseek` と `openai-compatible` のキーは単一タスクの実行中のみメモリに保持され（ディスクやキーリングに保存されません）、他のプロバイダーは OS 資格情報サービスを使用します。URL と非秘密設定は共通設定ファイルへ保存されます。変更後はモデルカタログを更新します。
 
 ## 翻訳
 
-プロバイダーとモデル、利用可能なローカル量子化、対象言語、共通指示、温度、top P/K、min P、各種ペナルティ、最大トークン、思考モード、対応モデルのビジョン入力を設定します。
+プロバイダーとモデル、利用可能なローカル量子化、対象言語、共通指示、温度、top P/K、min P、各種ペナルティ、最大トークン、推論・思考モード、対応モデルのビジョン入力を設定します。
 
 頻繁に使うモデルと出力項目は、キャンバス上部の処理セレクターからも変更できます。
 
@@ -38,4 +38,4 @@ Local、Atlas Cloud、OpenAI、Gemini、Claude、DeepSeek、OpenAI-compatible、
 
 選択、テキスト、描画、消しゴム、カラーピッカー、削除、移動、ウィンドウに合わせるへ 1 文字を割り当てます。現在のショートカット編集は実行中 UI セッションを更新し、`~/.koharu/config.toml` には含まれません。
 
-パイプライン、プロバイダー、翻訳、組版、Agent の設定は `~/.koharu/config.toml` の所有セクションに保存されます。認証情報はこのファイルへ書かないでください。
+パイプライン、プロバイダー、翻訳、組版、Agent、`http` の設定は `~/.koharu/config.toml` の所有セクションに保存されます。認証情報はこのファイルへ書かないでください。

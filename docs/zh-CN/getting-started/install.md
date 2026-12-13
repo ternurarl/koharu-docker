@@ -17,13 +17,13 @@ Windows 也可以使用 WinGet：
 winget install --id mayocream.koharu
 ```
 
-Linux 可能需要 Tauri 应用常用的 WebKit 和桌面库。若有适配当前发行版的软件包，请优先使用它。
+Linux 提供 `.deb` 与 `.rpm` 安装包，桌面前端基于内嵌 CEF 与 GTK 桌面库（`libgtk-3`、AppIndicator 与 `librsvg2`，不需要 WebKitGTK）。若有适配当前发行版的软件包，请优先使用它。
 
 ## 首次启动
 
 原生运行时准备完毕后，Koharu 会显示项目浏览器。首次启动可能需要下载原生运行时包，因此耗时更长。具体模型文件会在第一次使用该模型时解析。
 
-下载需要访问 GitHub Release 资源；模型权重通常还需要访问 Hugging Face。进度显示在活动中心。软件包发布到本地缓存期间不要关闭应用。
+下载需要访问 GitHub Release 资源、PyPI（CUDA 运行时包）、AMD ROCm 仓库（`stable.repo.amd.com`，ROCm 运行时包），模型权重还需要访问 Hugging Face。进度显示在活动中心。软件包发布到本地缓存期间不要关闭应用。
 
 ## 更新
 

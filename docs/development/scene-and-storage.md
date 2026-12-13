@@ -18,9 +18,13 @@ flowchart BT
   presentation["TextLayout + Typography<br/>+ optional authored Geometry"]
   content["TextContent + SourceText + Translation"]
   analysis["Region + Geometry + OCR analysis"]
+  bubble["BubbleRegion + Geometry"]
 
   presentation -->|"presents"| content
+  presentation -->|"fits-to"| analysis
+  presentation -->|"flows-in"| bubble
   content -->|"recognized-from"| analysis
+  analysis -->|"inside"| bubble
 ```
 
 Detection geometry therefore remains source analysis instead of becoming a movable visible layer. Translation can change without losing OCR provenance, and presentation can change without rewriting semantic text.
@@ -49,4 +53,4 @@ Garbage collection is explicit. It retains blobs referenced by both valid disk s
 
 ## Application boundary
 
-The application stores each project as a `.khrproj` directory and owns project naming, active-page selection, undo grouping, and UI projection. Renderer, pipeline, and Agent consume snapshots and submit semantic patches; they do not write storage files directly.
+Both the desktop application (`koharu-app`) and the headless server (`koharu-rpc`) store each project as a `.khrproj` directory and own project naming, active-page selection, undo grouping, and UI or API projection. Renderer, pipeline, and Agent consume snapshots and submit semantic patches; they do not write storage files directly.

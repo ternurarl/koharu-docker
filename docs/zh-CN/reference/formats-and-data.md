@@ -28,14 +28,16 @@ Documents/Koharu/<project-name>.khrproj/
 
 ## 配置与凭据
 
-共享设置位于 `~/.koharu/config.toml`，按流水线、翻译服务、排字和智能体划分所有者区段。缺少区段或新增字段时会合并默认值。错误的手工编辑可能阻止初始化，请优先使用设置 UI。
+共享设置位于 `~/.koharu/config.toml`，按流水线、翻译服务、排字、智能体与 `http` 客户端划分所有者区段。缺少区段或新增字段时会合并默认值。错误的手工编辑可能阻止初始化，请优先使用设置 UI。
 
-服务商凭据位于操作系统安全凭据服务，与配置和项目文件分离。备份项目不会备份 API Key 或智能体账号会话。
+在桌面端，服务商凭据通过操作系统安全凭据服务保存；在无头服务端（`koharu-rpc`），`deepseek` 与 `openai-compatible` 密钥仅保存在进程内存中供单次任务使用并随后销毁（不落盘也不入系统钥匙串），其他托管服务使用系统凭据服务。凭据与配置和项目文件分离；备份项目不会备份 API Key 或智能体账号会话。
 
 ## 运行时与模型缓存
 
 ```text
-<OS cache>/koharu/packages/
+<resource_dir>/store/          # 桌面端
+<data_dir>/packages/           # headless 服务端
+<OS cache>/koharu/packages/    # 库默认目录
 ```
 
 缓存可以重建。关闭 Koharu 后移除它，会迫使应用重新解析所需包与模型。桌面进程或原生库仍在运行时绝不要删除缓存。

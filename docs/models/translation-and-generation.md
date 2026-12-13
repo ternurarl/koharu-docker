@@ -27,15 +27,15 @@ The Generation settings expose controls supported by Koharu's common translation
 - top P, top K, and min P;
 - repeat, frequency, and presence penalties;
 - maximum output tokens;
-- thinking mode for models that support it;
-- vision input for models that accept source-page images.
+- reasoning / thinking mode (`reasoning` in backend configuration, off by default) for models that support it;
+- vision input (`vision` in backend configuration, on by default for vision-capable models) for models that accept source-page images.
 
 Provider defaults are a good baseline. Change one variable at a time. For translation, very high randomness usually makes terminology and names less consistent.
 
-Thinking mode can improve difficult contextual choices but increases latency and token use. A provider or model that does not support the option may ignore it or reject the request.
+Reasoning mode can improve difficult contextual choices but increases latency and token use. When disabled on thinking-capable providers, Koharu explicitly sends a thinking-off setting (`thinking` disabled / `reasoning_effort: "none"`); unsupported models omit the option.
 
 ## Model capability
 
-Text-only models receive semantic source text. When Vision input is enabled, a vision-capable translation model also receives the source page image. The switch is unavailable for cataloged models without vision support; OpenAI-compatible endpoints are user-declared, so enable it only when the selected model accepts image messages.
+Text-only models receive semantic source text. When Vision input is enabled, a vision-capable translation model also receives the source page image. The switch is unavailable for cataloged models without vision support; OpenAI-compatible endpoints are user-declared and discovered models default to vision-capable, so disable vision input if your chosen endpoint or model does not accept image messages.
 
 Review generated translations before export. Koharu stores the result as editable project data rather than treating model output as final authority.

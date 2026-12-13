@@ -45,4 +45,4 @@ The application intercepts these commands only when an editable text field is no
 
 ## Shortcut conflicts
 
-The shortcut editor accepts one character per tool. Avoid assigning the same character to multiple tools: the first matching tool in the toolbar order wins. Appearance and tool shortcuts are desktop UI settings and do not change exported pages.
+The shortcut editor accepts one character per tool. Avoid assigning the same character to multiple actions: **Fit Window** takes precedence before toolbar tools, and remaining tool conflicts resolve in toolbar order (`Select`, `Text`, `Brush`, `Eraser`, `Color picker`, `Remove`, `Pan`). Appearance and tool shortcuts are desktop UI settings and do not change exported pages.

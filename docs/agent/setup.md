@@ -15,7 +15,7 @@ Koharu Agent is a project-aware Codex client built into the editor. It uses devi
 4. Enter the displayed device code and approve the sign-in.
 5. Return to Koharu and wait for the account and model list to load.
 
-Only one sign-in attempt can run at a time. Cancel it before starting another.
+Only one sign-in attempt can run at a time (the panel does not expose a cancel button; an unfinished device login expires after 15 minutes or stops when switching projects or closing the window).
 
 ## Configure the agent
 
@@ -27,6 +27,6 @@ The Agent uses the open project's semantic state as its starting context. It doe
 
 Agent authentication is separate from credentials under **Settings -> Providers**. Signing into ChatGPT does not configure OpenAI as the pipeline translator, and entering an OpenAI API key does not sign in Koharu Agent.
 
-Use **Sign out** to cancel active work, clear the current agent session, and remove the Codex account authorization used by Koharu.
+**Sign out** is disabled while an agent run is active; cancel the active run first, then use **Sign out** to clear the current agent session and remove the Codex account authorization used by Koharu.
 
 Continue with [Work with projects](/agent/work-with-projects/).

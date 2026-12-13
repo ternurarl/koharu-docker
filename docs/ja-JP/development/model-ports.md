@@ -17,7 +17,7 @@ Koharu は Rust で、ピン留めされたチェックポイントに対して�
 python -c "import json,struct; f=open('model.safetensors','rb'); n=struct.unpack('<Q',f.read(8))[0]; h=json.loads(f.read(n)); print([k for k in h if 'projector' in k])"
 ```
 
-書き上げられた移行ガイドは、チェックポイントが決められる細部で誤りを含むことがあります。Hayai Nova の移植では、ガイドは公開チェックポイントに存在しない線形バイアスの切替を記述し、`koharu-torch` に存在しない `Path` 構造フィールドを使っていました。権威はチェックポイントです。
+書き上げられた移行ガイドは、チェックポイントが決められる細部で誤りを含むことがあります。Hayai Nova の移植（過去の Hayai OCR v2.5 Nova の例。現在の実装は Hayai OCR v2.7 Supernova です）では、ガイドは公開チェックポイントに存在しない線形バイアスの切替を記述し、`koharu-torch` に存在しない `Path` 構造フィールドを使っていました。権威はチェックポイントです。
 
 `VarStore::load` は登録済みの変数をたどり、ファイルに欠けていればエラーにしますが、ファイルに余分なキーは無視します。そのため訓練時の補助分類ヘッドは無害で、プレースホルダー層を登録する必要はありません。
 
@@ -93,7 +93,7 @@ Rust テストを Python のリテラルに合わせるために `\u{...}` エ�
 <store>/hugging-face/models/<owner>--<repo>/snapshots/<revision>/<file>
 ```
 
-ストアのルートディレクトリは `dirs::cache_dir()/koharu/packages` です。ホストがデータディレクトリを設定している場合は、そのディレクトリ下の packages です。対象がすでにファイルの場合、`HuggingFaceFile::resolve` は早期に返します。
+ストアの既定ルートは `dirs::cache_dir()/koharu/packages` です。デスクトップ版は `<resource_dir>/store` に、headless サーバー（`koharu-rpc`）は `<data_dir>/packages` に上書き設定します。対象がすでにファイルの場合、`HuggingFaceFile::resolve` は早期に返します。
 
 ## チェックリスト
 

@@ -36,18 +36,20 @@ Shared typed settings live at:
 ~/.koharu/config.toml
 ```
 
-The file contains owned sections for the pipeline, translation providers, typesetting, and agent. Defaults are merged when a section or newer field is absent. Invalid manual edits can prevent initialization, so prefer the Settings UI.
+The file contains owned sections for the pipeline, translation providers, typesetting, agent, and `http` client settings. Defaults are merged when a section or newer field is absent. Invalid manual edits can prevent initialization, so prefer the Settings UI.
 
 ## Credentials
 
-Provider credentials use the operating system's secure credential service. They are intentionally separate from `config.toml` and project files. Backing up a project does not back up provider keys or the Koharu Agent account session.
+In the desktop app, provider credentials use the operating system's secure credential service. In the headless server (`koharu-rpc`), `deepseek` and `openai-compatible` credentials are held in process memory for a single task and dropped on completion (never written to disk or the OS keyring), while other hosted providers use the OS credential service. Secrets are intentionally separate from `config.toml` and project files. Backing up a project does not back up provider keys or the Koharu Agent account session.
 
 ## Runtime and model cache
 
-Native runtime packages and model files live below the operating system cache directory:
+Native runtime packages and model files live under `<resource_dir>/store` on desktop, `<data_dir>/packages` in the headless server, or `<cache>/koharu/packages/` as the library default:
 
 ```text
-<cache>/koharu/packages/
+<resource_dir>/store/          # desktop default
+<data_dir>/packages/           # headless server
+<cache>/koharu/packages/       # library default
 ```
 
 This cache is replaceable. Removing it while Koharu is closed forces required packages and models to be resolved again. Never remove it while the desktop process or one of its native libraries is active.

@@ -10,14 +10,15 @@ description: 构建 Tauri 桌面应用、运行聚焦检查、生成 IPC 绑定�
 - Rust 1.95 或更高版本及 Rust 2024 edition 工具链
 - Bun 1.0 或更高版本
 - LLVM 15 或更高版本
+- `uv`（`uvx`），用于本地预览或构建文档
 - 原生依赖需要的平台 C/C++ 构建工具
 
-Linux 还需要 GTK 3 与对应发行版的 X11 桌面库。Windows 使用 MSVC 构建工具。
+Linux 桌面开发还需要 `pkg-config`、GTK 3、`libxdo-dev`、`libssl-dev`、`libayatana-appindicator3-dev`、`librsvg2-dev` 与对应发行版的 X11 桌面库（headless 构建需 `pkg-config`、`clang`、`libclang-dev`、`libssl-dev` 与 `libfontconfig-dev`）。macOS CEF helper 构建需要 `rustup target add aarch64-apple-darwin x86_64-apple-darwin`。Windows 使用 MSVC 构建工具。
 
 ## 安装与运行
 
 ```bash
-git clone https://github.com/mayocream/koharu.git
+git clone https://github.com/koharu-rs/koharu.git
 cd koharu
 bun install
 bun dev
@@ -29,6 +30,11 @@ bun dev
 
 ```bash
 bun run build
+cargo build -p koharu-pipeline --release --bin pipeline-task
+
+# 或仅构建 Tauri 无关的 headless 服务端
+cargo build -p koharu --release --no-default-features --features headless
+cargo build -p koharu-pipeline --release --bin pipeline-task
 
 cargo check -p koharu
 cargo test -p koharu-pipeline
@@ -40,7 +46,7 @@ bun run check
 bun run --filter @koharu/ui typecheck
 ```
 
-`bun run build` 使用 `tauri build --no-bundle`，可执行文件写入 `target/release`。安装包由发布工作流构建。只有任务明确要求时才运行端到端测试。
+`bun run build` 使用 `tauri build --no-bundle`，可执行文件写入 `target/release`；运行管线需要把 `pipeline-task` 放在 `koharu` 同级目录或 `PATH` 中。安装包由发布工作流构建。只有任务明确要求时才运行端到端测试。
 
 ## IPC 绑定
 

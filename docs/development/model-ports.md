@@ -7,7 +7,7 @@ description: Verify an upstream model port against the reference implementation,
 
 Koharu reimplements upstream models in Rust against a pinned checkpoint. A port is correct only when it reproduces the reference implementation on identical inputs; a plausible-looking output is not evidence.
 
-This page is the short form. The full treatment, with worked examples and the measured numbers behind each rule, is in [Simplified Chinese](/zh-CN/development/model-ports/).
+This page is the short form. The full treatment, with worked examples and the measured numbers behind each rule, is available in [Simplified Chinese](/zh-CN/development/model-ports/) and [Japanese](/ja-JP/development/model-ports/).
 
 ## What must match
 
@@ -51,7 +51,7 @@ Place a pinned checkpoint in the runtime store so `resolve()` finds it without a
 <store>/hugging-face/models/<owner>--<repo>/snapshots/<revision>/<file>
 ```
 
-The store root is `dirs::cache_dir()/koharu/packages`, or the configured data directory when the host sets one.
+The library default store root is `dirs::cache_dir()/koharu/packages`, while the desktop app overrides it to `<resource_dir>/store` and the headless server (`koharu-rpc`) overrides it to `<data_dir>/packages`.
 
 ## Checklist
 

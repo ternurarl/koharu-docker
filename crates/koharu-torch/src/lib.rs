@@ -1,3 +1,8 @@
+//! Safe Rust bindings for LibTorch derived from `tch-rs`.
+//!
+//! Dynamically loads the `koharu-torch` C++ shim built against LibTorch `v2.13.0`
+//! at runtime via `koharu-runtime` instead of static/linker-time binding.
+
 #[macro_use]
 extern crate lazy_static;
 

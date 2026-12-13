@@ -4,6 +4,10 @@
 //! assets, and model provenance. This crate supplies those meanings through
 //! independently versioned components and validates them at every project
 //! snapshot boundary.
+//!
+//! Built as a custom domain kernel rather than using `bevy_ecs`: Koharu scenes
+//! require durable snapshot storage, transactional revisioned edits, schema-enforced
+//! structural relations, and deterministic undo/patch replay across snapshots.
 
 mod change;
 mod component;

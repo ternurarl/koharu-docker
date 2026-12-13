@@ -5,14 +5,14 @@ description: Connect local, hosted, machine-translation, and OpenAI-compatible p
 
 # Translation Providers
 
-Koharu presents one model picker across local and hosted translation backends. A model selection identifies its provider, model ID, optional quantization, and whether vision input is enabled.
+Koharu presents one model picker across local and hosted translation backends. A model selection identifies its provider, model ID, optional quantization, and capability flags (`vision` and `reasoning`), while enabled switches live in generation settings.
 
 ## Provider types
 
 The current provider set includes:
 
 - **Local** GGUF models through llama.cpp;
-- **Atlas Cloud**, **OpenAI**, **Gemini**, **Claude**, and **DeepSeek**;
+- **OpenAI**, **Gemini**, **Claude**, **Grok**, **MiniMax**, and **DeepSeek**;
 - **OpenRouter**;
 - **LM Studio** and a generic **OpenAI-compatible** endpoint;
 - **DeepL**, **Google Cloud Translation**, and **Caiyun**.
@@ -25,7 +25,7 @@ Open **Settings -> Providers**, choose a provider, and enter the fields it expos
 
 After choosing a model, use **Settings -> Translation -> Vision input** to include the source page image. For an OpenAI-compatible endpoint, enable it only when the endpoint and chosen model actually support image messages.
 
-Credentials are stored through the operating system's secure credential service. Endpoint and provider settings are written to `~/.koharu/config.toml`; secret values are not written there.
+In the desktop application, credentials are stored through the operating system's secure credential service. In the headless HTTP server (`koharu-rpc`), `DeepSeek` and `OpenAI-compatible` credentials are held in process memory for a single task and dropped when that task finishes (never written to disk or the OS keyring), while other hosted providers use the OS credential service. Endpoint and provider settings are written to `~/.koharu/config.toml`; secret values are not written there.
 
 ## Choose a model
 

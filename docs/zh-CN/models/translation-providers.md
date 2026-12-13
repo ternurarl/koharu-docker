@@ -5,14 +5,14 @@ description: 连接本地、托管、机器翻译与 OpenAI 兼容服务。
 
 # 翻译服务商
 
-Koharu 用统一模型选择器呈现本地和托管翻译后端。一次模型选择记录服务商、模型 ID、可选量化以及是否启用视觉输入。
+Koharu 用统一模型选择器呈现本地和托管翻译后端。一次模型选择记录服务商、模型 ID、可选量化以及模型能力标记（`vision` 与 `reasoning`），实际启用开关位于生成设置中。
 
 ## 服务类型
 
 当前包括：
 
 - 通过 llama.cpp 运行 GGUF 的 **Local**
-- **Atlas Cloud**、**OpenAI**、**Gemini**、**Claude**、**DeepSeek**
+- **OpenAI**、**Gemini**、**Claude**、**Grok**、**MiniMax**、**DeepSeek**
 - **OpenRouter**
 - **LM Studio** 与通用 **OpenAI-compatible** 端点
 - **DeepL**、**Google Cloud Translation**、**Caiyun**
@@ -25,7 +25,7 @@ Koharu 用统一模型选择器呈现本地和托管翻译后端。一次模型�
 
 选择模型后，可通过**设置 -> 翻译 -> 视觉输入**附带源页面图像。对于 OpenAI 兼容端点，只有端点和所选模型确实支持图像消息时才启用。
 
-凭据通过操作系统安全凭据服务保存。URL 和非秘密设置写入 `~/.koharu/config.toml`，秘密值不会写入该文件。
+在桌面端中，凭据通过操作系统安全凭据服务保存。在无头 HTTP 服务端（`koharu-rpc`）中，`DeepSeek` 与 `OpenAI-compatible` 密钥只保存在进程内存中供单次任务使用，任务结束即清除（不落盘、不写入系统钥匙串）；其余托管服务使用操作系统凭据服务。URL 和非秘密设置写入 `~/.koharu/config.toml`，秘密值不会写入该文件。
 
 ## 模型与隐私
 

@@ -17,7 +17,7 @@ Koharu 以 Rust 对着固定版本的检查点重写上游模型。只有在相�
 python -c "import json,struct; f=open('model.safetensors','rb'); n=struct.unpack('<Q',f.read(8))[0]; h=json.loads(f.read(n)); print([k for k in h if 'projector' in k])"
 ```
 
-书面迁移指南在检查点能定论的细节上可能出错。Hayai Nova 移植中，指南写了一个发布检查点并不存在的线性偏置开关，还用了一个 `koharu-torch` 里根本没有的 `Path` 构造字段。检查点才是权威。
+书面迁移指南在检查点能定论的细节上可能出错。Hayai Nova 移植（历史上的 Hayai OCR v2.5 Nova；当前 live 移植已升级为 Hayai OCR v2.7 Supernova）中，指南写了一个发布检查点并不存在的线性偏置开关，还用了一个 `koharu-torch` 里根本没有的 `Path` 构造字段。检查点才是权威。
 
 `VarStore::load` 遍历已注册的变量，缺少就报错，但会忽略文件里多出来的键。因此训练期的辅助分类头是无害的，不需要注册占位层。
 
@@ -93,7 +93,7 @@ python -c "import json,struct; f=open('model.safetensors','rb'); n=struct.unpack
 <store>/hugging-face/models/<owner>--<repo>/snapshots/<revision>/<file>
 ```
 
-存储根目录是 `dirs::cache_dir()/koharu/packages`；若宿主配置了数据目录，则是该目录下的 packages。当目标已是文件时，`HuggingFaceFile::resolve` 会提前返回。
+库默认存储根目录是 `dirs::cache_dir()/koharu/packages`；桌面端会在启动时将其覆盖为 `<resource_dir>/store`，headless 服务端（`koharu-rpc`）则将其设置为 `<data_dir>/packages`。当目标已是文件时，`HuggingFaceFile::resolve` 会提前返回。
 
 ## 检查清单
 

@@ -42,8 +42,8 @@ Use the page rail to:
 - select one page or a multi-page range;
 - rename a page;
 - drag pages into a new order;
-- delete pages after confirmation;
-- import more files or another folder.
+- delete pages immediately without a confirmation dialog (use Undo to restore);
+- import files or a folder when the project has no pages yet (use **File -> Import Pages** once pages exist).
 
 Page order controls project processing order and the numeric prefix used for exported filenames.
 

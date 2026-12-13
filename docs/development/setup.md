@@ -10,14 +10,15 @@ description: Build the Tauri desktop application, run focused checks, regenerate
 - Rust 1.95 or later with the Rust 2024 edition toolchain;
 - Bun 1.0 or later;
 - LLVM 15 or later;
+- `uv` (`uvx`) if building or serving documentation locally;
 - platform C/C++ build tools required by native dependencies.
 
-Linux development also needs GTK 3 and the X11 desktop libraries for your distribution. Windows native work uses MSVC build tools.
+Linux desktop development also needs `pkg-config`, GTK 3, `libxdo-dev`, `libssl-dev`, `libayatana-appindicator3-dev`, `librsvg2-dev`, and X11 desktop libraries (headless builds need `pkg-config`, `clang`, `libclang-dev`, `libssl-dev`, and `libfontconfig-dev`). macOS CEF helper builds require `rustup target add aarch64-apple-darwin x86_64-apple-darwin`. Windows native work uses MSVC build tools.
 
 ## Install and run
 
 ```bash
-git clone https://github.com/mayocream/koharu.git
+git clone https://github.com/koharu-rs/koharu.git
 cd koharu
 bun install
 bun dev
@@ -29,9 +30,17 @@ bun dev
 
 ```bash
 bun run build
+cargo build -p koharu-pipeline --release --bin pipeline-task
 ```
 
-The repository build script uses `tauri build --no-bundle`; the executable is written under `target/release`. Installer packaging is performed by the release workflow.
+The repository build script uses `tauri build --no-bundle`; the executable is written under `target/release`. Keep `pipeline-task` beside the `koharu` executable so pipeline jobs can spawn the task subprocess. Installer packaging is performed by the release workflow.
+
+To build the Tauri-free headless HTTP server instead:
+
+```bash
+cargo build -p koharu --release --no-default-features --features headless
+cargo build -p koharu-pipeline --release --bin pipeline-task
+```
 
 ## Focused checks
 

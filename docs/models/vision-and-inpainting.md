@@ -9,9 +9,9 @@ Open **Settings -> Pipeline** to choose one model for each processing stage. Eac
 
 ## Detection
 
-**Koharu Layout RF-DETR Seg 2XL** is the current detection processor. It finds text, speech bubbles, and panels and produces segmentation data used by later stages.
+**Koharu Layout RF-DETR Seg 2XL** (backed by the **Koharu Layout HighRes** checkpoint `mayocream/koharu-layout-highres`) is the current detection processor. It finds text, onomatopoeia, speech bubbles, and panels and produces segmentation data used by later stages.
 
-Its optional text, bubble, and panel thresholds control how much evidence is required for each class. Lower thresholds retain more uncertain regions and can increase false positives. Raise a threshold only after checking several representative pages.
+Its optional `text_threshold`, `onomatopoeia_threshold`, `bubble_threshold`, and `panel_threshold` settings control how much evidence is required for each class (the desktop UI exposes text, bubble, and panel, while `onomatopoeia_threshold` is configurable in `config.toml` or via headless config). Adaptive per-page detection resolution can be configured via `KOHARU_LAYOUT_RESOLUTION` (`highres`, `balanced`, `fast`, `auto:<pixels>`, square, or `widthxheight`). Lower thresholds retain more uncertain regions and can increase false positives. Raise a threshold only after checking several representative pages.
 
 ## OCR
 
@@ -20,7 +20,7 @@ Current OCR choices are:
 - **PaddleOCR-VL 1.6** — the default general vision-language OCR path;
 - **Manga OCR** — specialized for Japanese manga text;
 - **Baberu OCR** — an alternative manga-oriented recognizer;
-- **Hayai OCR** — an ultra-lightweight crop-level recognizer for Japanese, Chinese, Korean, and English.
+- **Hayai OCR** — **Hayai OCR v2.7 Supernova**, an ultra-lightweight crop-level recognizer for Japanese, Chinese, Korean, and English (selectable via `config.toml` or headless `PATCH /api/v1/config`; not yet listed in the desktop **Settings -> Pipeline** dropdown).
 
 OCR runs on detected text regions. A recognizer cannot recover text that detection omitted, so inspect regions before treating an empty OCR result as a language-model problem.
 

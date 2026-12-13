@@ -71,7 +71,7 @@ Koharu keeps page organization, text detection, OCR, translation, artwork cleanu
 
 !!! note "Local by default"
 
-    Koharu keeps project data locally by default. When you configure a hosted translation or generation provider, the provider receives the data required for that request.
+    Koharu keeps project images, text, and scene data locally by default. When you configure a hosted translation or generation provider, the provider receives the data required for that request. Official release builds compiled with `SENTRY_DSN` also send crash and session diagnostics to Sentry (`send_default_pii` disabled); builds without `SENTRY_DSN` disable Sentry reporting.
 
 ## Find a specific answer
 

@@ -21,11 +21,11 @@ Review automatic output at both reading size and high zoom. Look for:
 
 ## Manual removal mask
 
-Choose **Remove**, set a brush diameter, and paint only the source marks that need reconstruction. Finish the gesture, then run the inpainting stage for the current page.
+Choose **Remove**, set a brush diameter, and paint only the source marks that need reconstruction. Releasing the pointer immediately starts a region-scoped inpainting job for that stroke.
 
 Use several controlled strokes instead of covering a large bubble. Include enough of each glyph for the model to remove it, but avoid neighboring line art whenever possible.
 
-Cancel the gesture if the mask is wrong. Stopping the later processing job does not convert its temporary mask into a visible layer.
+Cancel the gesture with `Escape` before releasing if the mask is wrong. Stopping the running job discards any uncommitted output without leaving a temporary mask layer behind.
 
 ## Authored raster repair
 
@@ -35,4 +35,4 @@ Use **Brush** and **Eraser** when a deterministic manual touch-up is faster than
 
 LaMa and AOT are direct inpainting choices. FLUX.2 Klein and RORem Mixed are generative choices with prompt controls and heavier runtime requirements. See [Vision and inpainting models](/models/vision-and-inpainting/) before switching.
 
-Rerunning inpainting replaces derived cleanup for the selected scope. Preserve any manual correction on its own authored raster layer.
+Rerunning the inpainting stage without a manual mask skips pages that already have a Cleanup layer; use **Remove** for targeted retouches, or remove the existing Cleanup layer before rerunning. Preserve any manual correction on its own authored raster layer.

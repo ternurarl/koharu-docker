@@ -16,17 +16,17 @@ description: 所有设置页面及其持久化行为的参考。
 
 ## 流水线
 
-选择检测、OCR 与图像修复模型。模型拥有的字段会随之显示，包括检测的文字/气泡/分格阈值，以及生成式修复的正负提示词。切换模型时，各处理器配置会独立保留。
+选择检测、OCR 与图像修复模型。模型拥有的字段会随之显示，包括检测的文字/气泡/分格阈值（`onomatopoeia_threshold` 也可在 `config.toml` 中配置），以及生成式修复的正负提示词。切换模型时，各处理器配置会独立保留。
 
 ## 服务商
 
-配置 Local、Atlas Cloud、OpenAI、Gemini、Claude、DeepSeek、OpenAI-compatible、OpenRouter、LM Studio、DeepL、Google Cloud Translation 与 Caiyun。
+配置 Local、OpenAI、Gemini、Claude、Grok、MiniMax、DeepSeek、OpenAI-compatible、OpenRouter、LM Studio、DeepL、Google Cloud Translation 与 Caiyun。
 
-凭据保存在操作系统凭据服务，URL 和非秘密选项保存在共享配置文件。服务设置变化后会刷新模型目录。
+桌面端把凭据保存在操作系统凭据服务；headless 服务端（`koharu-rpc`）中，`deepseek` 与 `openai-compatible` 密钥仅存进程内存供单次任务使用（不写入磁盘或钥匙串），其余服务商使用系统凭据服务。URL 和非秘密选项保存在共享配置文件。服务设置变化后会刷新模型目录。
 
 ## 翻译
 
-设置服务商与模型、可用的本地量化、目标语言、项目指令、温度、top P/K、min P、各类惩罚、最大 token、思考模式，以及受支持模型的视觉输入。
+设置服务商与模型、可用的本地量化、目标语言、项目指令、温度、top P/K、min P、各类惩罚、最大 token、推理/思考模式，以及受支持模型的视觉输入。
 
 常用模型与输出字段也可以从画布上方的处理选择器修改。
 
@@ -38,4 +38,4 @@ description: 所有设置页面及其持久化行为的参考。
 
 为选择、文本、绘画、橡皮擦、取色器、移除、平移和适应窗口分配一个字符。当前快捷键编辑只更新正在运行的 UI 会话，不属于 `~/.koharu/config.toml`。
 
-流水线、服务商、翻译、排字与智能体配置分别使用 `~/.koharu/config.toml` 中的所有者区段。不要把凭据写入该文件。
+流水线、服务商、翻译、排字、智能体与 `http` 配置分别使用 `~/.koharu/config.toml` 中的所有者区段。不要把凭据写入该文件。

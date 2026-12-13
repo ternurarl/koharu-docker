@@ -5,7 +5,7 @@ description: Understand the ownership path from React through Tauri into scenes,
 
 # Architecture
 
-Koharu is one desktop application, not a web client attached to a separate server.
+Koharu builds primarily as one desktop application (`gui` feature), and also provides a headless HTTP server mode (`--headless` with the `headless` feature via `koharu-rpc`) over the same core crates.
 
 ```mermaid
 flowchart TB
@@ -13,11 +13,16 @@ flowchart TB
   entry["crates/koharu<br/>(startup, diagnostics, build integration)"]
   app["crates/koharu-app<br/>(application state, commands, lifecycle)"]
   desktop["crates/koharu-desktop<br/>(CEF + WGPU composition)"]
+  rpc["crates/koharu-rpc<br/>(headless REST + SSE)"]
   scene["koharu-scene"]
   storage["koharu-storage"]
+  config["koharu-config"]
+  secrets["koharu-secrets"]
   pipeline["koharu-pipeline"]
   ml["koharu-ml"]
-  native["native runtimes"]
+  leptonica["koharu-leptonica"]
+  runtime["koharu-runtime"]
+  native["native bindings (-sys + bindgen)"]
   translator["koharu-translator"]
   renderer["koharu-renderer"]
   canvas["koharu-canvas"]
@@ -27,13 +32,23 @@ flowchart TB
   frontend -->|"generated direct Tauri commands<br/>and typed channels"| app
   entry --> app
   entry --> desktop
+  entry --> rpc
   app --> desktop
   app --> scene --> storage
-  app --> pipeline --> ml --> native
+  app --> pipeline --> ml --> leptonica
+  ml --> runtime --> native
   app --> translator
+  app --> config
+  app --> secrets
   desktop --> renderer --> canvas
-  renderer --> psd
+  app --> psd --> renderer
   app --> agent
+  rpc --> pipeline
+  rpc --> scene
+  rpc --> translator
+  rpc --> renderer
+  rpc --> config
+  rpc --> secrets
 ```
 
 ## Frontend
@@ -44,7 +59,9 @@ The frontend invokes named Tauri commands directly. It does not maintain an HTTP
 
 ## Application
 
-`crates/koharu` owns process startup, diagnostics, Tauri configuration, and build integration. It composes `koharu-app` with `koharu-desktop`. `koharu-app` owns Tauri-managed state, project lifecycle, command serialization, processing jobs, desktop synchronization, and agent hosting. Independent typed channels publish project, canvas, job, download, preference, and resource updates.
+`crates/koharu` owns process startup, diagnostics, Tauri configuration, and build integration. It composes `koharu-app` with `koharu-desktop` for the `gui` build, or dispatches `--headless` to `koharu-rpc` for the `headless` REST/SSE server. `koharu-app` owns Tauri-managed state, project lifecycle, command serialization, processing jobs, desktop synchronization, and agent hosting. Five independent typed channels publish project, canvas, job, download, and resource updates, while preferences are loaded in startup state and saved via commands.
+
+`koharu-config` owns typed, live-reloading sections in `~/.koharu/config.toml`, and `koharu-secrets` owns OS credential-service access.
 
 Rust signatures generate `packages/koharu/lib/protocol.ts`; that file is derived output.
 
@@ -54,7 +71,7 @@ Rust signatures generate `packages/koharu/lib/protocol.ts`; that file is derived
 
 ## Processing and translation
 
-`koharu-pipeline` owns the fixed page workflow, model lifetime, scheduling, progress, stop semantics, and incremental stage commits. `koharu-ml` owns model implementations and the shared device abstraction. `koharu-translator` owns local and hosted translation connectivity.
+`koharu-pipeline` owns the fixed page workflow, model lifetime, scheduling, progress, stop semantics, incremental stage commits, and task subprocess isolation (`pipeline-task`). `koharu-ml` owns model implementations and the shared device abstraction, using `koharu-leptonica` for image/mask analysis. `koharu-translator` owns local and hosted translation connectivity (holding `DeepSeek` and `OpenAI-compatible` task credentials in memory in headless mode).
 
 ## Rendering and desktop composition
 
@@ -62,4 +79,4 @@ Rust signatures generate `packages/koharu/lib/protocol.ts`; that file is derived
 
 ## Native bindings
 
-Safe Rust wrappers (`koharu-torch`, `koharu-llama`, and `koharu-diffusion`) are separated from their unsafe `-sys` dynamic-loading crates. `koharu-runtime` discovers, downloads, validates, and loads native packages.
+Safe Rust wrappers (`koharu-torch`, `koharu-llama`, and `koharu-diffusion`) are separated from their unsafe `-sys` dynamic-loading crates (`koharu-torch-sys`, `koharu-llama-sys`, and `koharu-diffusion-sys`) generated with `koharu-bindgen`. `koharu-runtime` discovers, downloads, validates, and loads native packages.

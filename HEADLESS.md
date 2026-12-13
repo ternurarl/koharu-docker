@@ -1,9 +1,8 @@
-# Headless mode (REST + SSE) on Koharu 0.66.x
+# Headless mode (REST + SSE) on Koharu 0.83.5
 
 The upstream project dropped its headless server and the /api/v1 REST transport
 in the 0.63.0 "rebuild" commit (d53d3d7). This branch restores a headless mode
-on the *rebuilt* 0.66.x engine, re-establishing the legacy /api/v1 REST style
-without pulling in Tauri, CEF, GTK, or a window server.
+on the rebuilt engine without pulling in Tauri, CEF, GTK, or a window server.
 
 ## What changed
 
@@ -22,8 +21,11 @@ without pulling in Tauri, CEF, GTK, or a window server.
 
 ## Build (Linux, local)
 
-    # Requires: build-essential cmake clang libclang-dev libssl-dev libfontconfig-dev curl git
+    # Requires: build-essential pkg-config clang libclang-dev libssl-dev libfontconfig-dev curl git
     cargo build -p koharu --release --locked --no-default-features --features headless
+    cargo build -p koharu-pipeline --release --locked --bin pipeline-task
+
+Keep `pipeline-task` alongside the `koharu` binary (or in `PATH`) so pipeline runs can isolate each task in a child process.
 
 ## Run
 
@@ -151,18 +153,9 @@ JobStatus is snake_case: running | completed | cancelled | failed.
 - GET /config returns the new section-based config (pipeline/providers/
   typesetting) rather than the legacy AppConfig.
 
-## Verification status
-
-Cargo manifests and the feature graph resolve (cargo generate-lockfile
-succeeded). A full cargo check requires the native -sys build scripts
-(bindgen + the LibTorch C++ shim), so run it inside the Dockerfile's Ubuntu
-builder.
-
 ## Deployment notes (fnnas, verified 2026-08-14)
 
-- In --gpu mode the working OCR/translation combo is baberu-ocr plus a remote
-  translation provider: local GGUF translation is unavailable because --gpu
-  skips llama.cpp, and paddleocr-vl-1.6 also depends on llama.cpp.
+- In --gpu mode the Torch-only OCR models (`baberu-ocr`, `hayai-ocr`, `manga-ocr`) work with a remote translation provider: local GGUF translation is unavailable because --gpu skips llama.cpp, and `paddleocr-vl-1.6` also depends on llama.cpp.
 - deepseek and openai-compatible credentials arrive with
   PUT /config/providers/{id}/secret and live only in server memory until the
   task that consumes them ends, then they are dropped. Send the key before

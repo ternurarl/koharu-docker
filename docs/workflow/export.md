@@ -11,7 +11,7 @@ Use **File -> Export PNG** or **File -> Export PSD** after reviewing the page co
 
 If the page rail contains a selection, Koharu exports those pages. Otherwise it exports the active page. Choose an output directory in the native folder dialog.
 
-Files receive a project-order prefix and a sanitized page label:
+Files receive a 1-based numeric prefix over the exported selection order and a sanitized page label:
 
 ```text
 0001_page-name.png

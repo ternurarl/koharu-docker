@@ -24,7 +24,7 @@ Use **Text** to create text presentation. A click creates point text, while a dr
 
 ## Paint and erase
 
-**Brush** paints an authored raster layer with the selected color and diameter. **Eraser** removes pixels from an authored raster target. These tools create durable artwork edits; they are different from the model-generated inpainting result.
+**Brush** paints an authored raster layer with the selected color and diameter. **Eraser** removes pixels from any selected raster target (erasing on a derived Cleanup layer promotes it to user-authored). These tools create durable artwork edits; they are different from the model-generated inpainting result.
 
 ## Sample a color
 
@@ -32,7 +32,7 @@ Use **Color picker** to sample the composited canvas. The chosen color can be ap
 
 ## Remove lettering
 
-Use **Remove** to paint a mask for a manual inpainting run. This mask is consumed by the next inpainting operation rather than becoming a visible paint layer. See [Cleanup and inpainting](/workflow/cleanup-and-inpainting/).
+Use **Remove** to paint a region mask; releasing the pointer immediately runs region-scoped inpainting over that stroke rather than storing a deferred mask layer. See [Cleanup and inpainting](/workflow/cleanup-and-inpainting/).
 
 ## Keyboard focus
 

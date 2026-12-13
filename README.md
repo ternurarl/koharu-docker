@@ -9,9 +9,9 @@
 
 ## 本仓库变更
 
-本仓库是 [mayocream/koharu](https://github.com/mayocream/koharu) 0.66.6 的 fork。`dev` 分支将其改造为 headless、面向 Docker 部署的构建，主要变化：
+本仓库基于 [mayocream/koharu](https://github.com/mayocream/koharu)（当前 workspace 版本 `0.83.5`），`dev` 分支将其改造为 headless、面向 Docker 部署的构建，主要变化：
 
-- **恢复 headless 模式与 /api/v1 REST 服务**：新增 `crates/koharu-rpc`（基于 axum 的 HTTP 服务，暴露 `/api/v1` REST 端点与 `/events` SSE，在重建的 0.66.x 引擎上复用旧版 REST 风格）。
+- **恢复 headless 模式与 /api/v1 REST 服务**：新增 `crates/koharu-rpc`（基于 axum 的 HTTP 服务，暴露 `/api/v1` REST 端点与 `/events` SSE，在重建引擎上复用旧版 REST 风格）。
 - **三种运行模式**：纯 CPU（`--cpu`，仅 Torch，跳过 llama/diffusion）、iGPU（`--gpu`，Torch + diffusion，远程翻译）、全量（额外初始化 llama.cpp 本地翻译）。
 - **Cargo features**：`gui`（默认）与 `headless`（后者跳过 tauri-build、CEF 入口与前端嵌入）。
 - **CLI**：`koharu --headless [--host 0.0.0.0] [--port 4000] [--data DIR] [--cpu|--gpu]`。
@@ -65,7 +65,7 @@ Koharu 使用多个预训练模型，各自针对页面流水线中的特定环�
 
 Koharu 使用目标检测来寻找文字区域、对话气泡与分割掩码。
 
-- [Koharu Layout RF-DETR Seg 2XL](https://huggingface.co/mayocream/koharu-layout-rfdetr-seg-2xl-1152)
+- [Koharu Layout HighRes](https://huggingface.co/mayocream/koharu-layout-highres)（配置 ID：`koharu-layout-rfdetr-seg-2xl`）
 
 #### OCR
 
@@ -74,6 +74,7 @@ Koharu 使用目标检测来寻找文字区域、对话气泡与分割掩码。
 - [PaddleOCR VL 1.6](https://huggingface.co/PaddlePaddle/PaddleOCR-VL-1.6)
 - [Manga OCR](https://huggingface.co/mayocream/manga-ocr)
 - [Baberu OCR](https://huggingface.co/genshiai-daichi/baberu-ocr)
+- [Hayai OCR v2.7 Supernova](https://huggingface.co/JustANormalTinkerer/hayai-ocr-v2.7-supernova)
 
 #### 修复
 
@@ -137,15 +138,15 @@ koharu --headless [--host <addr>] [--port <port>] [--data <dir>] [--cpu | --gpu]
 **pipeline**
 
 - `detection.model` — 仅 `"koharu-layout-rfdetr-seg-2xl"`
-- `ocr.model` — `baberu-ocr` | `manga-ocr` | `paddleocr-vl-1.6`（`paddleocr-vl-1.6` 依赖 llama，`--gpu` 下不可用）
+- `ocr.model` — `baberu-ocr` | `hayai-ocr` | `manga-ocr` | `paddleocr-vl-1.6`（仅 `paddleocr-vl-1.6` 依赖 llama，`--gpu` 下不可用）
 - `inpainting.model` — `lama` | `aot-inpainting` | `flux2-klein` | `rorem-mixed`
-- `translation.model` — `{"provider","model","quantization","vision"}`（`quantization` 仅对 `local` 有意义，远程填 `null`）
+- `translation.model` — `{"provider","model","quantization","vision","reasoning"}`（`quantization` 仅对 `local` 有意义，远程填 `null`；`vision`/`reasoning` 为模型能力标记）
 - `translation.target_language` — BCP47 串：`zh-CN`/`zh`/`zh-Hans`/`zh-TW`/`en-US`/`ja-JP`/`fr-FR`/`pt-BR`/`es-ES`/`tr-TR`/…
 - `translation.instructions` — `string | null`
-- `translation.generation` — `{"temperature","top_k","top_p","min_p","max_tokens","repeat_penalty","frequency_penalty","presence_penalty": null|float, "thinking": bool}`
-- `processor` — 每个模型独立调参（`rfdetr` 暴露 `text_threshold`/`bubble_threshold`/`panel_threshold`）
+- `translation.generation` — `{"temperature","top_k","top_p","min_p","max_tokens","repeat_penalty","frequency_penalty","presence_penalty": null|float, "reasoning": null|bool, "vision": null|bool}`
+- `processor` — 每个模型独立调参（`koharu-layout-rfdetr-seg-2xl` 暴露 `text_threshold`/`onomatopoeia_threshold`/`bubble_threshold`/`panel_threshold`；支持通过环境变量 `KOHARU_LAYOUT_RESOLUTION` 控制自适应检测分辨率）
 
-**providers** — 12 个 id：`local`、`atlas-cloud`、`openai`、`gemini`、`claude`、`deepseek`、`openai-compatible`、`openrouter`、`lm-studio`、`deepl`、`google-cloud-translation`、`caiyun`；多数 `settings` 为空对象 `{}` — `openai-compatible` = `{"base_url": url|null, "vision": false}`，`lm-studio` = `{"base_url": url|null}`，`deepl` = `{"base_url": url|null}`。
+**providers** — 13 个 id：`local`、`openai`、`gemini`、`claude`、`grok`、`minimax`、`deepseek`、`openai-compatible`、`openrouter`、`lm-studio`、`deepl`、`google-cloud-translation`、`caiyun`；多数 `settings` 为空对象 `{}` — `openai-compatible` = `{"base_url": url|null}`，`lm-studio` = `{"base_url": url|null}`，`deepl` = `{"base_url": url|null}`。
 
 **typesetting** — `{"font_families": ["CCWildWords", "Adobe 黑体 Std"]}`
 
@@ -158,7 +159,7 @@ koharu --headless [--host <addr>] [--port <port>] [--data <dir>] [--cpu | --gpu]
 ### 翻译模型捷径
 
 - `PUT /llm/current`，body `{"model": {"provider","model","quantization","vision"}, "instructions"?}` → `204`（与 `PATCH pipeline.translation.model` 写同一字段）
-- `GET /llm/current` → `{"model": {...}, "targetLanguage": "..."}`（无 `status` 字段）
+- `GET /llm/current` → `{"model": {...}, "targetLanguage": "...", "instructions"?: "..."}`
 - `GET /llm/catalog` → `{"models": [{"provider","model","name","quantizations": [{"id","name"}], "vision"}]}`
 
 ### 注意事项

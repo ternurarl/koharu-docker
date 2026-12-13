@@ -15,13 +15,13 @@ flowchart LR
   detection --> inpainting["Inpainting"]
 ```
 
-An execution unit is one stage on one page. Pages enter in project order, and once detection commits for a page that page's later branches become ready immediately — there is no global barrier that waits for every page's detection. OCR, translation, and inpainting therefore interleave across pages.
+An execution unit is one stage on one page. Pages enter in project order, and `Detection` acts as a scope-wide barrier: every page in scope completes `Detection` before `OCR`, `Translation`, and `Inpainting` run. Once all detections finish, `OCR`, `Translation`, and `Inpainting` interleave across pages.
 
-Each stage produces a semantic scene patch. The application commits it immediately, synchronizes the current canvas, and groups all revisions from one invocation into one undo step.
+Task runs execute inside the short-lived `pipeline-task` child process so native heap and accelerator allocations return to the operating system when the task exits. Each stage produces a semantic scene patch. The application commits it immediately, synchronizes the current canvas, and groups all revisions from one invocation into one undo step.
 
 ## Scheduling and residency
 
-Accelerator inference uses one admission lane because representative heterogeneous overlap reduced throughput through compute and memory-bandwidth contention. CPU-only execution can retain independent per-model lanes.
+Accelerator inference uses one admission lane because representative heterogeneous overlap reduced throughput through compute and memory-bandwidth contention. Remote translation runs outside that accelerator gate with concurrency 4 (`TRANSLATION_CONCURRENCY = 4`), while local stages run at concurrency 1; CPU-only execution can retain independent per-model lanes.
 
 Models load on demand and stay resident for reuse. A stage's model is released once its work has drained — no job of that stage is still running and none remains — so a model can outlive a single page, and models of overlapping stages can be resident at once. Failure and stop close the unfinished jobs, then release what is still resident; the failure path may unload first. Remote translation has no local model, so its release reports that nothing was resident. A stage that runs out of device memory is retried once after the other models are unloaded.
 
@@ -39,8 +39,8 @@ The canvas, flattened PNG, layer crops, and PSD adapter consume this same frame.
 
 ## Desktop composition
 
-The WebView draws interface chrome, menus, controls, and inspectors. It stays transparent over the canvas region. Native WGPU/Vello output is composed beneath it in the same desktop window.
+Cross-platform CEF off-screen rendering draws interface chrome, menus, controls, and inspectors. It stays transparent over the canvas region and is composited with native WGPU/Vello output inside one desktop window surface (`koharu-desktop`).
 
-Validate visual changes through the final desktop window. A WebView screenshot alone cannot prove that native canvas pixels are present, and a native render alone cannot prove that transparency and interface composition are correct.
+Validate visual changes through the final desktop window. A browser-layer screenshot alone cannot prove that native canvas pixels are present, and a native render alone cannot prove that transparency and interface composition are correct.
 
-On Windows, the development WebView2 endpoint is `http://127.0.0.1:4000`; use semantic CDP inspection for the web layer and native window capture for the final composite.
+In debug builds across platforms, CEF exposes `remote-debugging-port=4000` (`http://127.0.0.1:4000`); use semantic CDP inspection for the web layer and native window capture for the final composite.

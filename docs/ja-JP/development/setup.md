@@ -10,14 +10,15 @@ description: Tauri アプリのビルド、集中チェック、IPC 生成、ド
 - Rust 1.95 以降と Rust 2024 edition ツールチェーン
 - Bun 1.0 以降
 - LLVM 15 以降
+- ドキュメントをローカルで確認・ビルドする場合は `uv`（`uvx`）
 - ネイティブ依存関係に必要な C/C++ ビルドツール
 
-Linux では GTK 3 と各ディストリビューション向けの X11 デスクトップライブラリが必要です。Windows は MSVC ビルドツールを使います。
+Linux デスクトップ開発では `pkg-config`、GTK 3、`libxdo-dev`、`libssl-dev`、`libayatana-appindicator3-dev`、`librsvg2-dev`、X11 ライブラリが必要です（headless ビルドでは `pkg-config`、`clang`、`libclang-dev`、`libssl-dev`、`libfontconfig-dev` が必要）。macOS の CEF ヘルパービルドには `rustup target add aarch64-apple-darwin x86_64-apple-darwin` が必要です。Windows は MSVC ビルドツールを使います。
 
 ## インストールと実行
 
 ```bash
-git clone https://github.com/mayocream/koharu.git
+git clone https://github.com/koharu-rs/koharu.git
 cd koharu
 bun install
 bun dev
@@ -29,6 +30,11 @@ bun dev
 
 ```bash
 bun run build
+cargo build -p koharu-pipeline --release --bin pipeline-task
+
+# Tauri を使わない headless サーバーのみをビルドする場合
+cargo build -p koharu --release --no-default-features --features headless
+cargo build -p koharu-pipeline --release --bin pipeline-task
 
 cargo check -p koharu
 cargo test -p koharu-pipeline
@@ -40,7 +46,7 @@ bun run check
 bun run --filter @koharu/ui typecheck
 ```
 
-`bun run build` は `tauri build --no-bundle` を使い、実行ファイルを `target/release` に出力します。インストーラー作成はリリースワークフローの責任です。E2E テストは明示的に必要な作業だけで実行します。
+`bun run build` は `tauri build --no-bundle` を使い、実行ファイルを `target/release` に出力します。パイプライン実行には `pipeline-task` を `koharu` と同じディレクトリまたは `PATH` に配置してください。インストーラー作成はリリースワークフローの責任です。E2E テストは明示的に必要な作業だけで実行します。
 
 ## IPC バインディング
 

@@ -9,16 +9,16 @@ description: 选择检测、OCR、图像修复处理器并了解其取舍。
 
 ## 检测
 
-当前检测处理器是 **Koharu Layout RF-DETR Seg 2XL**。它寻找文字、气泡和分格，并生成后续阶段使用的分割数据。
+当前检测处理器是 **Koharu Layout RF-DETR Seg 2XL**（使用 **Koharu Layout HighRes** 权重 `mayocream/koharu-layout-highres`）。它寻找文字、拟声词（`onomatopoeia`）、气泡和分格，并生成后续阶段使用的分割数据。
 
-文字、气泡、分格阈值越低，保留的不确定区域越多，误检也可能增加。只应在检查多张代表页面后调整。
+可选的 `text_threshold`、`onomatopoeia_threshold`、`bubble_threshold` 和 `panel_threshold` 控制各类别所需置信度（桌面端 UI 暴露文字、气泡、分格阈值，`onomatopoeia_threshold` 可在 `config.toml` 或 headless 配置中设置）；还可通过环境变量 `KOHARU_LAYOUT_RESOLUTION` 设置按页自适应检测分辨率（`highres`、`balanced`、`fast`、`auto:<pixels>`、正方形或 `widthxheight`）。阈值越低，保留的不确定区域越多，误检也可能增加。只应在检查多张代表页面后调整。
 
 ## OCR
 
 - **PaddleOCR-VL 1.6** — 默认通用视觉语言 OCR
 - **Manga OCR** — 面向日文漫画文字
 - **Baberu OCR** — 另一种漫画识别器
-- **Hayai OCR** — 超轻量的裁切级识别器，覆盖日文、中文、韩文与英文
+- **Hayai OCR** — **Hayai OCR v2.7 Supernova**，超轻量的裁切级识别器，覆盖日文、中文、韩文与英文（可通过 `config.toml` 或 headless `PATCH /api/v1/config` 选择；当前桌面端**设置 -> 流水线**下拉框尚未列出）。
 
 OCR 只对检测文字区域运行。检测遗漏的文字无法由 OCR 恢复，所以空结果不一定是识别模型本身的问题。
 

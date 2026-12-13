@@ -18,9 +18,13 @@ flowchart BT
   presentation["TextLayout + Typography<br/>+ optional authored Geometry"]
   content["TextContent + SourceText + Translation"]
   analysis["Region + Geometry + OCR analysis"]
+  bubble["BubbleRegion + Geometry"]
 
   presentation -->|"presents"| content
+  presentation -->|"fits-to"| analysis
+  presentation -->|"flows-in"| bubble
   content -->|"recognized-from"| analysis
+  analysis -->|"inside"| bubble
 ```
 
 検出ジオメトリは移動可能な表示レイヤーになりません。OCR の由来を残したまま翻訳を変え、意味テキストを書き換えずに組版を変えられます。
@@ -39,4 +43,4 @@ flowchart BT
 
 ガベージコレクションは明示的で、両方の有効ディスク状態と undo 履歴を含む生存スコープの blob を保持します。
 
-アプリは `.khrproj` の命名、現在ページ、履歴グループ、UI 投影を所有し、レンダラーやパイプラインはストレージファイルへ直接書きません。
+デスクトップアプリ（`koharu-app`）および headless サーバー（`koharu-rpc`）が `.khrproj` の命名、現在ページ、履歴グループ、UI/API 投影を所有し、レンダラーやパイプラインはストレージファイルへ直接書きません。

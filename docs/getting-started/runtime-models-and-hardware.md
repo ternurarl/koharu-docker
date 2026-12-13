@@ -9,15 +9,15 @@ Koharu assembles the native libraries and model files required by the features y
 
 ## Runtime selection
 
-Koharu discovers hardware during startup and selects one shared device for its ML stack:
+Koharu discovers hardware during startup and ranks accelerator devices by class before ties are broken by VRAM and compute capability:
 
-1. Metal on Apple-silicon macOS;
-2. CUDA when a compatible NVIDIA driver is available;
-3. ROCm/HIP when a supported AMD target is discovered;
-4. Vulkan when a usable Vulkan device is available;
-5. CPU when no accelerator path is usable.
+1. Metal on Apple-silicon macOS, or discrete NVIDIA CUDA GPUs;
+2. discrete AMD ROCm/HIP GPUs;
+3. integrated CUDA GPUs;
+4. integrated ROCm/HIP GPUs;
+5. Vulkan devices.
 
-Availability still depends on the operating system, driver, model backend, and native package published for that platform. CPU fallback is normal and prioritizes correctness over speed.
+The full desktop runtime requires a supported GPU because `llama.cpp` and `stable-diffusion.cpp` do not ship CPU-only packages. On Vulkan-only hosts, Torch runs on CPU while `llama.cpp` and `stable-diffusion.cpp` use Vulkan. CPU-only execution (`--headless --cpu`) is available in the headless server for Torch-only stages with remote translation.
 
 ## What gets downloaded
 
@@ -27,16 +27,16 @@ Koharu resolves three kinds of data on demand:
 - pinned or versioned model files;
 - local GGUF quantizations selected for translation.
 
-Runtime packages are stored under the operating system cache directory in `koharu/packages`. Project data is stored separately under `Documents/Koharu`, and settings are stored in `~/.koharu/config.toml`.
+Runtime packages are stored under `<resource_dir>/store` in the desktop app, `<data_dir>/packages` in the headless server (defaulting to `<local_data>/Koharu/packages`), or `<cache>/koharu/packages` as the library default. Project data is stored separately under `Documents/Koharu`, and settings are stored in `~/.koharu/config.toml`.
 
 Downloads are staged and then published into the cache. A failed or interrupted download can be retried on the next launch or model use.
 
 ## Resource monitoring
 
-The editor reports host memory, compute utilization, and model residency. Pipeline models load lazily and can remain resident for reuse. On accelerator systems, Koharu may evict an idle model when the next stage needs more memory.
+The editor reports process CPU utilization, process RAM versus total RAM, and selected GPU utilization and VRAM. Pipeline runs execute in a short-lived `pipeline-task` child process and release each stage's model as its work drains, returning native memory to the operating system when the task finishes rather than keeping models resident across runs. During overlapping stages, an out-of-memory failure unloads other stage models and retries once.
 
 Smaller local-model quantizations use less memory, usually with some quality trade-off. Begin with a moderate quantization instead of choosing the largest file your disk can hold.
 
 ## When startup fails
 
-Confirm that GitHub release assets and Hugging Face are reachable, update the GPU driver, and retry once. If the same package repeatedly fails, capture the full error and follow [Troubleshooting](/reference/troubleshooting/).
+Confirm that GitHub release assets, PyPI, AMD's ROCm repository (`stable.repo.amd.com`), and Hugging Face are reachable, update the GPU driver, and retry once. If the same package repeatedly fails, capture the full error and follow [Troubleshooting](/reference/troubleshooting/).

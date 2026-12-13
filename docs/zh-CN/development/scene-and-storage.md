@@ -18,9 +18,13 @@ flowchart BT
   presentation["TextLayout + Typography<br/>+ optional authored Geometry"]
   content["TextContent + SourceText + Translation"]
   analysis["Region + Geometry + OCR analysis"]
+  bubble["BubbleRegion + Geometry"]
 
   presentation -->|"presents"| content
+  presentation -->|"fits-to"| analysis
+  presentation -->|"flows-in"| bubble
   content -->|"recognized-from"| analysis
+  analysis -->|"inside"| bubble
 ```
 
 检测几何因此始终是原稿分析，不会变成可移动可见图层。翻译变化不丢失 OCR 来源，排字变化也不必重写语义文本。
@@ -43,4 +47,4 @@ flowchart BT
 
 垃圾回收是显式操作，会保留两个有效磁盘状态及所有活动场景作用域引用的 blob，包括会话撤销历史。
 
-应用负责 `.khrproj` 命名、活动页面、撤销分组和 UI 投影。渲染器、流水线与智能体只消费快照并提交语义补丁，不直接写存储文件。
+桌面应用（`koharu-app`）和 headless 服务端（`koharu-rpc`）都负责 `.khrproj` 命名、活动页面、撤销分组以及 UI/API 投影。渲染器、流水线与智能体只消费快照并提交语义补丁，不直接写存储文件。
