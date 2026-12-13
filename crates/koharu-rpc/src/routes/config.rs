@@ -101,7 +101,9 @@ async fn set_provider_secret(
     Json(req): Json<ProviderSecretRequest>,
 ) -> ApiResult<StatusCode> {
     match id.parse::<Provider>() {
-        Ok(provider) if provider.takes_task_secret() => app.secrets.lock().insert(provider, req.secret),
+        Ok(provider) if provider.takes_task_secret() => {
+            app.secrets.lock().insert(provider, req.secret)
+        }
         // Anything else, including an id this build does not know, keeps the
         // previous behaviour and lands in the OS credential service under `id`.
         _ => {

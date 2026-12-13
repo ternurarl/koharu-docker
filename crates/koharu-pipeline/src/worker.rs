@@ -109,7 +109,9 @@ pub(crate) async fn execute(
                     scene = committer
                         .commit(StageOutput { page, stage, patch })
                         .await
-                        .with_context(|| format!("failed to commit {stage} output for page {page}"))?;
+                        .with_context(|| {
+                            format!("failed to commit {stage} output for page {page}")
+                        })?;
                 }
                 WorkerEvent::Finished(finished) => {
                     outcome = Some(finished);
@@ -482,7 +484,10 @@ impl TryFrom<WorkerProgress> for Progress {
         Ok(match progress {
             WorkerProgress::Started { pages, stages } => Self::Started {
                 pages,
-                stages: stages.iter().map(|name| parse_stage(name)).collect::<Result<_>>()?,
+                stages: stages
+                    .iter()
+                    .map(|name| parse_stage(name))
+                    .collect::<Result<_>>()?,
             },
             WorkerProgress::Loading { page, stage, model } => Self::Loading {
                 page,

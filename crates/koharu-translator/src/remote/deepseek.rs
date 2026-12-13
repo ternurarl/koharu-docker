@@ -85,10 +85,7 @@ pub(super) async fn translate(
     };
     let response: ChatResponse = send_json(
         "deepseek",
-        client
-            .post(URL)
-            .bearer_auth(api_key)
-            .json(&body),
+        client.post(URL).bearer_auth(api_key).json(&body),
     )
     .await?;
     let text = response

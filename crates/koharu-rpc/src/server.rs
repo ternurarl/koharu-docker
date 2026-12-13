@@ -17,7 +17,13 @@ use crate::state::App;
 /// stable-diffusion.cpp (for remote-provider translation without a GPU);
 /// gpu initializes Torch + stable-diffusion for iGPU inpainting while still
 /// skipping llama.cpp. With neither flag the full ML runtime is initialized.
-pub async fn serve(host: &str, port: u16, data: Option<PathBuf>, cpu: bool, gpu: bool) -> Result<()> {
+pub async fn serve(
+    host: &str,
+    port: u16,
+    data: Option<PathBuf>,
+    cpu: bool,
+    gpu: bool,
+) -> Result<()> {
     let data_dir = data.unwrap_or_else(|| {
         dirs::data_local_dir()
             .unwrap_or_else(|| PathBuf::from("."))

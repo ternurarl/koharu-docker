@@ -186,10 +186,7 @@ async fn start_pipeline(
             }
         };
 
-        app_c
-            .secrets
-            .lock()
-            .forget_staged_at_or_before(started_at);
+        app_c.secrets.lock().forget_staged_at_or_before(started_at);
         app_c.cancels.lock().remove(&op_id_c);
         if let Some(job) = app_c.jobs.lock().get_mut(&op_id_c) {
             job.status = status;

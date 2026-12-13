@@ -65,8 +65,15 @@ pub(crate) async fn translate(
             minimax::translate(client, &providers.minimax, model()?, generation, request).await
         }
         Provider::DeepSeek => {
-            deepseek::translate(client, &providers.deepseek, model()?, generation, request, secrets)
-                .await
+            deepseek::translate(
+                client,
+                &providers.deepseek,
+                model()?,
+                generation,
+                request,
+                secrets,
+            )
+            .await
         }
         Provider::OpenAiCompatible => {
             openai_compatible::translate(

@@ -2,12 +2,7 @@
 //! singleton pipeline configuration: GET describes it, PUT selects it,
 //! DELETE resets to the default. Loading happens lazily on first translation.
 
-use axum::{
-    Json, Router,
-    extract::State,
-    http::StatusCode,
-    routing::get,
-};
+use axum::{Json, Router, extract::State, http::StatusCode, routing::get};
 use koharu_pipeline::PipelineConfig;
 use koharu_translator::ModelSelection;
 use serde::{Deserialize, Serialize};
@@ -42,7 +37,9 @@ pub fn router() -> Router<AppState> {
     Router::new()
         .route(
             "/llm/current",
-            get(get_current_llm).put(put_current_llm).delete(delete_current_llm),
+            get(get_current_llm)
+                .put(put_current_llm)
+                .delete(delete_current_llm),
         )
         .route("/llm/catalog", get(get_catalog))
 }

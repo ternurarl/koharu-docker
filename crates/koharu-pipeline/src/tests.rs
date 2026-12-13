@@ -402,13 +402,9 @@ async fn image_fixture() -> (koharu_scene::Snapshot, koharu_scene::EntityId, Ima
                 koharu_scene::At::End,
             )?);
             let mut encoded = Vec::new();
-            image::codecs::png::PngEncoder::new(&mut encoded).write_image(
-                &[0, 0, 0, 255],
-                1,
-                1,
-                ExtendedColorType::Rgba8,
-            )
-            .map_err(|error| koharu_scene::Error::Invalid(error.to_string()))?;
+            image::codecs::png::PngEncoder::new(&mut encoded)
+                .write_image(&[0, 0, 0, 255], 1, 1, ExtendedColorType::Rgba8)
+                .map_err(|error| koharu_scene::Error::Invalid(error.to_string()))?;
             edit.set_asset(
                 page.expect("page ID is assigned by the edit"),
                 &AssetRole::new("source")?,

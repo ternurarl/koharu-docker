@@ -166,26 +166,24 @@ fn ocr_patch(base: &Snapshot, page: PageFixture, text: &str) -> Patch {
     edit.observe::<Region>(page.region).unwrap();
     edit.observe::<Geometry>(page.region).unwrap();
     edit.observe::<SourceText>(page.content).unwrap();
-    edit
-        .set(
-            page.content,
-            &SourceText {
-                text: Authored::generated(text.to_owned(), generated.clone()),
-                language: LanguageTag::new("ja-JP").ok(),
-            },
-        )
-        .unwrap();
-    edit
-        .set(
-            page.region,
-            &OcrAnalysis {
-                origin: Origin::Generated(generated),
-                direction: TextDirection::Horizontal,
-                confidence: None,
-                line_boundaries: Vec::new(),
-            },
-        )
-        .unwrap();
+    edit.set(
+        page.content,
+        &SourceText {
+            text: Authored::generated(text.to_owned(), generated.clone()),
+            language: LanguageTag::new("ja-JP").ok(),
+        },
+    )
+    .unwrap();
+    edit.set(
+        page.region,
+        &OcrAnalysis {
+            origin: Origin::Generated(generated),
+            direction: TextDirection::Horizontal,
+            confidence: None,
+            line_boundaries: Vec::new(),
+        },
+    )
+    .unwrap();
     edit.finish().unwrap()
 }
 
@@ -200,15 +198,14 @@ fn translation_patch(base: &Snapshot, page: PageFixture) -> Patch {
     let mut edit = base.edit_as(generated.clone());
     edit.observe::<SourceText>(page.content).unwrap();
     edit.observe::<Translation>(page.content).unwrap();
-    edit
-        .set(
-            page.content,
-            &Translation {
-                text: Authored::generated(format!("EN<{source}>"), generated),
-                language: LanguageTag::new("en-US").ok(),
-            },
-        )
-        .unwrap();
+    edit.set(
+        page.content,
+        &Translation {
+            text: Authored::generated(format!("EN<{source}>"), generated),
+            language: LanguageTag::new("en-US").ok(),
+        },
+    )
+    .unwrap();
     edit.finish().unwrap()
 }
 
@@ -318,7 +315,10 @@ async fn ocr_and_inpainting_for_one_page_rebase_in_either_order() {
             let inpaint_first = commit_sequence(base, &[&inpaint, &ocr]).unwrap();
 
             for final_state in [&ocr_first, &inpaint_first] {
-                assert_eq!(source_text(final_state, page).as_deref(), Some("recognized"));
+                assert_eq!(
+                    source_text(final_state, page).as_deref(),
+                    Some("recognized")
+                );
                 assert_eq!(
                     final_state
                         .component::<OcrAnalysis>(page.region)
@@ -349,7 +349,10 @@ async fn ocr_and_inpainting_over_an_existing_cleanup_layer_rebase_in_either_orde
     let refresh_first = commit_sequence(&established, &[&refresh, &ocr]).unwrap();
 
     for final_state in [&ocr_first, &refresh_first] {
-        assert_eq!(source_text(final_state, page).as_deref(), Some("recognized"));
+        assert_eq!(
+            source_text(final_state, page).as_deref(),
+            Some("recognized")
+        );
         assert_eq!(cleanup_layer(final_state, page.page), Some(cleanup));
     }
 }
@@ -378,7 +381,10 @@ async fn ocr_translation_and_inpainting_interleave_in_every_producible_order() {
     ];
     for order in orders {
         let final_state = commit_sequence(&seeded, order).unwrap();
-        assert_eq!(source_text(&final_state, page).as_deref(), Some("recognized"));
+        assert_eq!(
+            source_text(&final_state, page).as_deref(),
+            Some("recognized")
+        );
         assert_eq!(
             translation_text(&final_state, page).as_deref(),
             Some("EN<recognized>")
@@ -490,7 +496,10 @@ async fn patches_for_different_pages_commute() {
     let ocr_first = ocr_patch(&seeded, first, "recognized");
     let inpaint_second = inpainting_patch(&seeded, second, false);
     let final_state = commit_sequence(&seeded, &[&ocr_first, &inpaint_second]).unwrap();
-    assert_eq!(source_text(&final_state, first).as_deref(), Some("recognized"));
+    assert_eq!(
+        source_text(&final_state, first).as_deref(),
+        Some("recognized")
+    );
     assert_eq!(source_text(&final_state, second).as_deref(), Some("before"));
     assert!(cleanup_layer(&final_state, first.page).is_none());
     assert!(cleanup_layer(&final_state, second.page).is_some());
@@ -505,7 +514,10 @@ async fn patches_for_different_pages_commute() {
         translation_text(&final_state, first).as_deref(),
         Some("EN<before>")
     );
-    assert_eq!(source_text(&final_state, second).as_deref(), Some("recognized"));
+    assert_eq!(
+        source_text(&final_state, second).as_deref(),
+        Some("recognized")
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -615,7 +627,10 @@ async fn transfer_forwards_out_of_order_stage_patches_in_lockstep() {
         }
 
         let final_state = session.snapshot();
-        assert_eq!(source_text(&final_state, page).as_deref(), Some("recognized"));
+        assert_eq!(
+            source_text(&final_state, page).as_deref(),
+            Some("recognized")
+        );
         assert!(cleanup_layer(&final_state, page.page).is_some());
     }
 }

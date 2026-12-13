@@ -16,7 +16,7 @@ use koharu_scene::{EntityId, Snapshot};
 use serde::{Deserialize, Serialize};
 
 use crate::error::{ApiError, ApiResult};
-use crate::project::{import_images, source_image, ProjectInfo, ProjectSummary};
+use crate::project::{ProjectInfo, ProjectSummary, import_images, source_image};
 use crate::state::AppState;
 
 #[derive(Serialize)]
@@ -64,7 +64,9 @@ pub fn router() -> Router<AppState> {
         .route("/projects", get(list_projects).post(create_project))
         .route(
             "/projects/current",
-            get(get_current_project).put(open_project).delete(close_project),
+            get(get_current_project)
+                .put(open_project)
+                .delete(close_project),
         )
         .route("/projects/{name}", delete(delete_project))
         .route("/projects/current/pages", post(import_pages))
@@ -262,10 +264,7 @@ async fn get_thumbnail(
     Ok(webp_response(webp_bytes))
 }
 
-fn resolve_pages(
-    snapshot: &Snapshot,
-    requested: Option<&[EntityId]>,
-) -> ApiResult<Vec<EntityId>> {
+fn resolve_pages(snapshot: &Snapshot, requested: Option<&[EntityId]>) -> ApiResult<Vec<EntityId>> {
     match requested {
         None => Ok(snapshot.pages().map(|page| page.id()).collect()),
         Some(ids) => {
@@ -306,7 +305,9 @@ fn zip_bytes(files: Vec<(String, Vec<u8>)>) -> anyhow::Result<Vec<u8>> {
 fn sanitize(name: &str, fallback: &str) -> String {
     let cleaned: String = name
         .chars()
-        .filter(|character| character.is_ascii_alphanumeric() || *character == '-' || *character == '_')
+        .filter(|character| {
+            character.is_ascii_alphanumeric() || *character == '-' || *character == '_'
+        })
         .collect();
     if cleaned.is_empty() {
         fallback.to_owned()

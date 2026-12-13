@@ -171,7 +171,8 @@ impl<'a> Execution<'a> {
             // end but discards their output, so nothing is committed past that
             // point. The drain still runs: a job that did finish may have been
             // the last one holding a model.
-            if !self.stopped() && self.failure.is_none()
+            if !self.stopped()
+                && self.failure.is_none()
                 && let Err(error) = self.apply_completion(completion).await
             {
                 self.failure = Some(error);
