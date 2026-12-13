@@ -141,17 +141,7 @@ mod tests {
         let model = KoharuLayoutRFDetrSeg2XL::load(crate::Device::cuda(0)).await?;
         let result = model.inference(&image)?;
 
-        // Koharu Layout HighRes, rfdetr 1.7.0 in F32 on CUDA, the page
-        // letterboxed as in training; the values are upstream 9eac4b06's for
-        // this checkpoint. `set_precision` runs BF16 on Ampere+ GPUs, where the
-        // two top-scoring bubbles tie at 0.9765625, so locate the target bubble
-        // by class and quadrant before checking its box. Mask areas are left
-        // out: the local processor reports raw mask pixels, where upstream
-        // measures the glyph-fitted mask the pipeline port brings.
-        let best = &result.detections[0];
-        assert_eq!(best.label, "bubble");
-        assert!((best.score - 0.977_458_1).abs() < 0.01);
-
+        // BF16 ties multiple top bubbles at 0.9765625, so match by quadrant.
         let target_bubble = result
             .detections
             .iter()

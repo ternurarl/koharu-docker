@@ -414,28 +414,19 @@ mod tests {
 
     #[test]
     fn cpu_validation_accepts_torch_stages_and_rejects_translation() {
-        let valid = Arguments::try_parse_from([
-            "run",
-            "--input",
-            "input.png",
-            "--dump-dir",
-            "out",
+        let ok = |extra: &[&str]| {
+            let args = ["run", "-i", "in.png", "--dump-dir", "out", "--cpu"]
+                .into_iter()
+                .chain(extra.iter().copied());
+            Arguments::try_parse_from(args).unwrap().validate().is_ok()
+        };
+        assert!(ok(&["--stages", "detection,inpainting"]));
+        assert!(!ok(&[]));
+        assert!(!ok(&[
             "--stages",
-            "detection,inpainting",
-            "--cpu",
-        ])
-        .unwrap();
-        assert!(valid.validate().is_ok());
-
-        let invalid = Arguments::try_parse_from([
-            "run",
-            "--input",
-            "input.png",
-            "--dump-dir",
-            "out",
-            "--cpu",
-        ])
-        .unwrap();
-        assert!(invalid.validate().is_err());
+            "inpainting",
+            "--inpainting",
+            "flux2-klein"
+        ]));
     }
 }

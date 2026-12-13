@@ -78,12 +78,9 @@ pub(crate) fn set_precision(var_store: &mut nn::VarStore) {
 }
 
 fn validate_torch_cpu_device(initialized: Option<&Backend>) -> Result<()> {
-    if let Some(backend) = initialized
-        && matches!(backend, Backend::Cuda | Backend::Rocm)
-    {
+    if let Some(backend @ (Backend::Cuda | Backend::Rocm)) = initialized {
         bail!(
-            "cannot run Torch on CPU after initializing {backend} Torch \
-             (accelerator builds disable MKL, oneDNN, and OpenMP); \
+            "cannot run Torch on CPU after initializing {backend} Torch; \
              call koharu_ml::init_cpu() instead"
         );
     }
@@ -96,20 +93,13 @@ mod tests {
     use koharu_runtime::Backend;
 
     #[test]
-    fn cpu_execution_rejects_accelerator_torch_init() {
+    fn cpu_torch_rejects_accelerator_init() {
         for backend in [Backend::Cuda, Backend::Rocm] {
-            let error = validate_torch_cpu_device(Some(&backend)).unwrap_err();
-            assert!(
-                error.to_string().contains("koharu_ml::init_cpu()"),
-                "error for {backend} should name koharu_ml::init_cpu(): {error}"
-            );
+            let err = validate_torch_cpu_device(Some(&backend)).unwrap_err();
+            assert!(err.to_string().contains("koharu_ml::init_cpu()"));
         }
-    }
-
-    #[test]
-    fn cpu_execution_allows_cpu_vulkan_or_uninitialized() {
-        assert!(validate_torch_cpu_device(None).is_ok());
-        assert!(validate_torch_cpu_device(Some(&Backend::Cpu)).is_ok());
-        assert!(validate_torch_cpu_device(Some(&Backend::Vulkan)).is_ok());
+        for allowed in [None, Some(&Backend::Cpu), Some(&Backend::Vulkan)] {
+            assert!(validate_torch_cpu_device(allowed).is_ok());
+        }
     }
 }
