@@ -240,7 +240,12 @@ async fn start_pipeline(
     {
         let config = PipelineConfig::load()?;
         let config = (*config.read()?).clone();
-        validate_run(&config, NativeRuntimes::current(), &req.operation, &req.scope)?;
+        validate_run(
+            &config,
+            NativeRuntimes::current(),
+            &req.operation,
+            &req.scope,
+        )?;
     }
 
     let (snapshot, project_identity) = {
@@ -619,9 +624,7 @@ mod tests {
 
         // The text stages act on the selected entities themselves.
         for operation in [
-            Operation::Only {
-                stage: Stage::Ocr,
-            },
+            Operation::Only { stage: Stage::Ocr },
             Operation::Only {
                 stage: Stage::Translation,
             },
@@ -638,9 +641,7 @@ mod tests {
         let error = validate_run(
             &torch_only_config(),
             CPU,
-            &Operation::Stages {
-                stages: Vec::new(),
-            },
+            &Operation::Stages { stages: Vec::new() },
             &Scope::Project,
         )
         .unwrap_err();

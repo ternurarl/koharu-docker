@@ -110,7 +110,9 @@ impl ProjectLibrary {
         if !path.is_dir() {
             return Err(ProjectError::NotFound { name });
         }
-        Project::open(name, path).await.map_err(ProjectError::Storage)
+        Project::open(name, path)
+            .await
+            .map_err(ProjectError::Storage)
     }
 
     pub fn delete(&self, name: &str) -> Result<(), ProjectError> {
