@@ -246,16 +246,11 @@ impl Sppf {
     }
 
     fn pool(&self, xs: &Tensor) -> Tensor {
-        xs.constant_pad_nd([
-            self.kernel_size / 2,
-            self.kernel_size / 2,
-            self.kernel_size / 2,
-            self.kernel_size / 2,
-        ])
-        .max_pool2d(
+        let pad = self.kernel_size / 2;
+        xs.max_pool2d(
             [self.kernel_size, self.kernel_size],
             [1, 1],
-            [0, 0],
+            [pad, pad],
             [1, 1],
             false,
         )
@@ -727,5 +722,30 @@ impl YoloV8Seg {
         let (p3, p4, p5) = self.backbone.forward(xs);
         let (p3, p4, p5) = self.fpn.forward(&p3, &p4, &p5);
         self.head.forward(&p3, &p4, &p5)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use koharu_runtime::{Feature, Runtime};
+
+    use super::*;
+
+    #[tokio::test]
+    async fn sppf_pool_preserves_negative_silu_activations_at_borders() {
+        Runtime::discover([Feature::Torch])
+            .unwrap()
+            .initialize()
+            .await
+            .unwrap();
+        let vs = nn::VarStore::new(Device::Cpu);
+        let sppf = Sppf::load(&(vs.root() / "sppf"), 4, 4, 5);
+        let negative = Tensor::full([1, 2, 4, 4], -0.2, (Kind::Float, Device::Cpu));
+        let pooled = sppf.pool(&negative);
+        let values = Vec::<f32>::try_from(pooled.view([-1])).unwrap();
+        assert!(
+            values.iter().all(|&value| (value + 0.2).abs() < 1e-6),
+            "SPPF max_pool2d must use -inf padding instead of zero padding: {values:?}"
+        );
     }
 }

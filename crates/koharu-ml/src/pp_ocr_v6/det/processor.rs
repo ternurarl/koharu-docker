@@ -69,6 +69,9 @@ impl PPOCRV6MediumDetImageProcessor {
         }
         let rgb = image.to_rgb8();
         let (width, height) = rgb.dimensions();
+        if width == 0 || height == 0 {
+            bail!("PP-OCRv6 detection requires a non-empty image");
+        }
         let mut pixel_values = Tensor::from_slice(rgb.as_raw())
             .view([1, height as i64, width as i64, 3])
             .permute([0, 3, 1, 2])
@@ -107,7 +110,9 @@ impl PPOCRV6MediumDetImageProcessor {
                 .to_device(device);
             pixel_values = (pixel_values - mean) / std;
         }
-        // This channel reversal is performed after normalization in the Transformers processor.
+        // Upstream `PPOCRV5ServerDetImageProcessor` applies `image_mean = [0.406, 0.456, 0.485]`
+        // and `image_std = [0.225, 0.224, 0.229]` to RGB first and then reverses channels to BGR,
+        // yielding `[(B - 0.485)/0.229, (G - 0.456)/0.224, (R - 0.406)/0.225]` to match PaddleOCR.
         pixel_values = pixel_values.flip([1]);
         Ok(pixel_values)
     }
@@ -137,6 +142,9 @@ impl PPOCRV6MediumDetImageProcessor {
         }
         let map_width = size[3] as u32;
         let map_height = size[2] as u32;
+        if map_width == 0 || map_height == 0 {
+            bail!("expected non-empty PP-OCRv6 detection output map, got {size:?}");
+        }
         let values = Vec::<f32>::try_from(
             &output
                 .to_device(Device::Cpu)
@@ -145,6 +153,9 @@ impl PPOCRV6MediumDetImageProcessor {
                 .view([-1]),
         )?;
         let (dest_width, dest_height) = image.dimensions();
+        if dest_width == 0 || dest_height == 0 {
+            bail!("PP-OCRv6 detection requires a non-empty image");
+        }
         Ok(TextDetections {
             detections: boxes_from_bitmap(
                 &values,
@@ -660,5 +671,42 @@ mod tests {
         let detections = boxes_from_bitmap(&prediction, 64, 64, 64, 64, 0.3, 0.6, 1.5, 3, 100);
         assert_eq!(detections.len(), 2);
         assert!(detections[0].polygon[0][1] > detections[1].polygon[0][1]);
+    }
+
+    #[test]
+    fn detector_rejects_zero_sized_images() {
+        let processor = PPOCRV6MediumDetImageProcessor::default();
+        assert!(
+            processor
+                .preprocess(&DynamicImage::new_rgb8(0, 16), Device::Cpu)
+                .is_err()
+        );
+        assert!(
+            processor
+                .preprocess(&DynamicImage::new_rgb8(16, 0), Device::Cpu)
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn detector_default_normalization_and_bgr_flip_match_transformers() {
+        koharu_runtime::Runtime::discover([koharu_runtime::Feature::Torch])
+            .unwrap()
+            .initialize()
+            .await
+            .unwrap();
+        let processor = PPOCRV6MediumDetImageProcessor {
+            do_resize: false,
+            ..Default::default()
+        };
+        let image =
+            DynamicImage::ImageRgb8(image::RgbImage::from_pixel(2, 2, image::Rgb([255, 128, 0])));
+        let tensor = processor.preprocess(&image, Device::Cpu).unwrap();
+        let b = f32::try_from(tensor.get(0).get(0).get(0).get(0)).unwrap();
+        let g = f32::try_from(tensor.get(0).get(1).get(0).get(0)).unwrap();
+        let r = f32::try_from(tensor.get(0).get(2).get(0).get(0)).unwrap();
+        assert!((b - (0.0 - 0.485) / 0.229).abs() < 1e-5);
+        assert!((g - (128.0 / 255.0 - 0.456) / 0.224).abs() < 1e-5);
+        assert!((r - (1.0 - 0.406) / 0.225).abs() < 1e-5);
     }
 }

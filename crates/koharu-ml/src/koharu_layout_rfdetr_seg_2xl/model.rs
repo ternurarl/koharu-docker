@@ -23,7 +23,7 @@ pub(super) const CHECKPOINT_RESOLUTION: i64 = 1920;
 /// every later division.
 pub(super) const RESOLUTION_MULTIPLE: i64 = PATCH_SIZE * NUM_WINDOWS;
 
-const PATCH_SIZE: i64 = 12;
+pub(super) const PATCH_SIZE: i64 = 12;
 const NUM_WINDOWS: i64 = 2;
 /// Interpolated positional embeddings kept per input size. Pages of different
 /// aspect ratios resolve to different sizes, so only repeated pages and
@@ -37,7 +37,7 @@ const PROPOSALS_CACHE_ENTRIES: usize = 8;
 const DINO_DIM: i64 = 384;
 const DINO_HEADS: i64 = 6;
 const HIDDEN_DIM: i64 = 256;
-const NUM_QUERIES: i64 = 300;
+pub(super) const NUM_QUERIES: i64 = 300;
 const NUM_CLASSES_WITH_BACKGROUND: i64 = 5;
 const GROUP_DETR: i64 = 13;
 const DECODER_LAYERS: usize = 6;
@@ -1116,14 +1116,16 @@ fn build_encoder_proposals(
     kind: Kind,
     device: Device,
 ) -> (Tensor, Tensor) {
-    let options = (kind, device);
-    let grid_y = Tensor::linspace(0.0, (height - 1) as f64, height, options);
-    let grid_x = Tensor::linspace(0.0, (width - 1) as f64, width, options);
+    // Build the grid and validity mask in FP32 before casting to `kind`: BF16
+    // drops `+ 0.5` past 128 and collapses odd coordinates past 256 onto even
+    // neighbors on tall pages.
+    let float_options = (Kind::Float, device);
+    let grid_y = Tensor::linspace(0.0, (height - 1) as f64, height, float_options);
+    let grid_x = Tensor::linspace(0.0, (width - 1) as f64, width, float_options);
     let mesh = Tensor::meshgrid_indexing(&[grid_y, grid_x], "ij");
     let grid = Tensor::cat(&[mesh[1].unsqueeze(-1), mesh[0].unsqueeze(-1)], -1);
     let scale = Tensor::from_slice(&[width as f32, height as f32])
         .to_device(device)
-        .to_kind(kind)
         .view([1, 1, 2]);
     let grid = (grid.unsqueeze(0) + 0.5) / scale;
     let wh = Tensor::ones_like(&grid) * 0.05;
@@ -1132,7 +1134,7 @@ fn build_encoder_proposals(
         .gt(0.01)
         .logical_and(&proposals.lt(0.99))
         .all_dim(-1, true);
-    (proposals, valid)
+    (proposals.to_kind(kind), valid)
 }
 
 fn gen_sineembed_for_position(position: &Tensor) -> Tensor {
@@ -1351,5 +1353,28 @@ mod tests {
         crate::init().await.unwrap();
         let model = Model::new(Device::Cpu);
         assert_eq!(model.var_store.variables().len(), 600);
+    }
+
+    #[tokio::test]
+    async fn bf16_encoder_proposals_preserve_distinct_odd_rows_past_256() {
+        koharu_runtime::Runtime::discover([koharu_runtime::Feature::Torch])
+            .unwrap()
+            .initialize()
+            .await
+            .unwrap();
+        let height = 276;
+        let width = 4;
+        let (proposals, _) = build_encoder_proposals(1, height, width, Kind::BFloat16, Device::Cpu);
+        assert_eq!(proposals.kind(), Kind::BFloat16);
+        let y_coords = proposals
+            .to_kind(Kind::Float)
+            .reshape([height, width, 4])
+            .i((.., 0, 1));
+        let values = Vec::<f32>::try_from(y_coords.contiguous().view([-1])).unwrap();
+        assert!(
+            values[257] > values[256] && values[258] > values[257],
+            "BF16 tall-page anchor rows 256..=258 must stay strictly increasing: {:?}",
+            &values[256..=258]
+        );
     }
 }

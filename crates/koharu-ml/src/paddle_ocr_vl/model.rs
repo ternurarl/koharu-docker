@@ -963,9 +963,15 @@ fn apply_multimodal_rotary(
     sin: &Tensor,
     sections: &[i64],
 ) -> (Tensor, Tensor) {
-    let doubled = sections.iter().map(|value| value * 2).collect::<Vec<_>>();
-    let cos_chunks = cos.split_with_sizes(&doubled, -1);
-    let sin_chunks = sin.split_with_sizes(&doubled, -1);
+    // Matches Python's `mrope_section * 2` list repetition across the two
+    // half-head halves of `[cos, sin]`, not multiplying each section size by 2.
+    let repeated = sections
+        .iter()
+        .copied()
+        .chain(sections.iter().copied())
+        .collect::<Vec<_>>();
+    let cos_chunks = cos.split_with_sizes(&repeated, -1);
+    let sin_chunks = sin.split_with_sizes(&repeated, -1);
     let selected_cos = Tensor::cat(
         &cos_chunks
             .iter()
@@ -1026,4 +1032,43 @@ fn vision_position_ids(grid: [i64; 3], device: Device) -> Tensor {
         ],
         1,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use koharu_runtime::{Feature, Runtime};
+
+    use super::*;
+
+    #[tokio::test]
+    async fn multimodal_rotary_repeats_mrope_sections_twice() {
+        Runtime::discover([Feature::Torch])
+            .unwrap()
+            .initialize()
+            .await
+            .unwrap();
+        let sections = [2, 3, 3];
+        let head_dim = 16;
+        let query = Tensor::ones([1, 1, 1, head_dim], (Kind::Float, Device::Cpu));
+        let key = Tensor::ones([1, 1, 1, head_dim], (Kind::Float, Device::Cpu));
+        let cos = Tensor::stack(
+            &[
+                Tensor::full([1, 1, head_dim], 1.0, (Kind::Float, Device::Cpu)),
+                Tensor::full([1, 1, head_dim], 2.0, (Kind::Float, Device::Cpu)),
+                Tensor::full([1, 1, head_dim], 3.0, (Kind::Float, Device::Cpu)),
+            ],
+            0,
+        );
+        let sin = Tensor::zeros([3, 1, 1, head_dim], (Kind::Float, Device::Cpu));
+
+        let (rotated_query, _) = apply_multimodal_rotary(query, key, &cos, &sin, &sections);
+        let values = Vec::<f32>::try_from(rotated_query.view([-1])).unwrap();
+        assert_eq!(
+            values,
+            vec![
+                1.0, 1.0, 2.0, 2.0, 2.0, 3.0, 3.0, 3.0, // first half
+                1.0, 1.0, 2.0, 2.0, 2.0, 3.0, 3.0, 3.0, // second half
+            ]
+        );
+    }
 }
