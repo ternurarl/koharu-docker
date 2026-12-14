@@ -8,8 +8,8 @@ use std::path::PathBuf;
 
 use anyhow::{Context as _, Result, bail};
 use koharu_scene::{
-    AssetInput, AssetMetadata, AssetRole, At, Commit, EntityId, PageDraft, Revision, Session,
-    Snapshot,
+    AssetInput, AssetMetadata, AssetRole, At, Commit, EntityId, PageDraft, ProjectId, Revision,
+    Session, Snapshot,
 };
 use serde::Serialize;
 
@@ -98,6 +98,12 @@ impl ProjectLibrary {
     }
 }
 
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+pub struct ProjectIdentity {
+    pub name: String,
+    pub id: ProjectId,
+}
+
 /// One open project: its scene session plus lightweight UI history state.
 pub struct Project {
     pub session: Session,
@@ -135,6 +141,13 @@ impl Project {
 
     pub fn snapshot(&self) -> Snapshot {
         self.session.snapshot()
+    }
+
+    pub fn identity(&self) -> ProjectIdentity {
+        ProjectIdentity {
+            name: self.name.clone(),
+            id: self.session.project_id(),
+        }
     }
 
     pub fn revision(&self) -> Revision {

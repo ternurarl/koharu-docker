@@ -16,7 +16,10 @@ use koharu_scene::{EntityId, Snapshot};
 use serde::{Deserialize, Serialize};
 
 use crate::error::{ApiError, ApiResult};
-use crate::project::{ProjectInfo, ProjectSummary, import_images, source_image};
+use crate::project::{
+    Project, ProjectInfo, ProjectLibrary, ProjectSummary, import_images, source_image,
+    validate_project_name,
+};
 use crate::state::AppState;
 
 #[derive(Serialize)]
@@ -97,10 +100,28 @@ async fn open_project(
     State(app): State<AppState>,
     Json(req): Json<OpenProjectRequest>,
 ) -> ApiResult<Json<ProjectInfo>> {
-    let project = app.library.open(&req.name).await?;
-    let info = project.info()?;
-    *app.project.lock().await = Some(project);
-    Ok(Json(info))
+    Ok(Json(
+        open_project_in(&app.project, &app.library, &req.name).await?,
+    ))
+}
+
+async fn open_project_in(
+    project: &tokio::sync::Mutex<Option<Project>>,
+    library: &ProjectLibrary,
+    requested_name: &str,
+) -> ApiResult<ProjectInfo> {
+    let name = validate_project_name(requested_name)
+        .map_err(|error| ApiError::bad_request(error.to_string()))?;
+    let mut guard = project.lock().await;
+    if let Some(active) = guard.as_ref()
+        && active.name == name
+    {
+        return Ok(active.info()?);
+    }
+    let opened = library.open(&name).await?;
+    let info = opened.info()?;
+    *guard = Some(opened);
+    Ok(info)
 }
 
 async fn close_project(State(app): State<AppState>) -> ApiResult<StatusCode> {
@@ -112,15 +133,23 @@ async fn delete_project(
     State(app): State<AppState>,
     Path(name): Path<String>,
 ) -> ApiResult<StatusCode> {
-    let active = {
-        let guard = app.project.lock().await;
-        guard.as_ref().is_some_and(|project| project.name == name)
-    };
-    if active {
-        *app.project.lock().await = None;
-    }
-    app.library.delete(&name)?;
+    delete_project_in(&app.project, &app.library, &name).await?;
     Ok(StatusCode::NO_CONTENT)
+}
+
+async fn delete_project_in(
+    project: &tokio::sync::Mutex<Option<Project>>,
+    library: &ProjectLibrary,
+    requested_name: &str,
+) -> ApiResult<()> {
+    let name = validate_project_name(requested_name)
+        .map_err(|error| ApiError::bad_request(error.to_string()))?;
+    let mut guard = project.lock().await;
+    if guard.as_ref().is_some_and(|active| active.name == name) {
+        *guard = None;
+    }
+    library.delete(&name)?;
+    Ok(())
 }
 
 async fn import_pages(
@@ -332,4 +361,51 @@ fn webp_response(bytes: Vec<u8>) -> Response {
         .headers_mut()
         .insert(header::CONTENT_TYPE, HeaderValue::from_static("image/webp"));
     response.into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn reopening_the_active_project_is_idempotent() {
+        let data = tempfile::tempdir().unwrap();
+        let library = ProjectLibrary::new(data.path().join("projects")).unwrap();
+        drop(library.create("Book").await.unwrap());
+        let active = tokio::sync::Mutex::new(None);
+
+        let first = open_project_in(&active, &library, "Book").await.unwrap();
+        let second = open_project_in(&active, &library, "  Book  ")
+            .await
+            .unwrap();
+
+        assert_eq!(first.name, "Book");
+        assert_eq!(second.name, "Book");
+        assert_eq!(first.revision, second.revision);
+        assert!(
+            active
+                .lock()
+                .await
+                .as_ref()
+                .is_some_and(|p| p.name == "Book")
+        );
+    }
+
+    #[tokio::test]
+    async fn deleting_the_active_project_closes_it_and_trims_the_name() {
+        let data = tempfile::tempdir().unwrap();
+        let library = ProjectLibrary::new(data.path().join("projects")).unwrap();
+        let active = tokio::sync::Mutex::new(Some(library.create("Book").await.unwrap()));
+
+        delete_project_in(&active, &library, "  Book  ")
+            .await
+            .unwrap();
+
+        assert!(active.lock().await.is_none());
+        assert!(!data.path().join("projects").join("Book.khrproj").exists());
+        assert!(library.list().unwrap().is_empty());
+        // The deleted directory can be created again because the old session
+        // released its lock before the directory was removed.
+        drop(library.create("Book").await.unwrap());
+    }
 }
