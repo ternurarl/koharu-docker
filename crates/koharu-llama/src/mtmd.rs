@@ -6,6 +6,7 @@
 //! # Warning
 //! This API is experimental and subject to breaking changes.
 use std::ffi::{CStr, CString};
+use std::marker::PhantomData;
 use std::ptr::NonNull;
 use std::slice;
 
@@ -158,15 +159,16 @@ pub struct MtmdInputText {
 /// This represents an initialized multimodal context that can process
 /// text, images, and audio through llama.cpp's multimodal interface.
 #[derive(Debug)]
-pub struct MtmdContext {
+pub struct MtmdContext<'model> {
     pub(crate) context: NonNull<koharu_llama_sys::mtmd_context>,
+    _model: PhantomData<&'model LlamaModel>,
 }
 
 // MtmdContext is thread safe
-unsafe impl Send for MtmdContext {}
-unsafe impl Sync for MtmdContext {}
+unsafe impl Send for MtmdContext<'_> {}
+unsafe impl Sync for MtmdContext<'_> {}
 
-impl MtmdContext {
+impl<'model> MtmdContext<'model> {
     /// Initialize MTMD context from a multimodal projection file.
     ///
     /// # Arguments
@@ -186,7 +188,7 @@ impl MtmdContext {
     /// - The underlying C function returns null (indicating initialization failure)
     pub fn init_from_file(
         mmproj_path: &str,
-        text_model: &LlamaModel,
+        text_model: &'model LlamaModel,
         params: &MtmdContextParams,
     ) -> Result<Self, MtmdInitError> {
         let path_cstr = CString::new(mmproj_path)?;
@@ -201,7 +203,10 @@ impl MtmdContext {
         };
 
         let context = NonNull::new(context).ok_or(MtmdInitError::NullResult)?;
-        Ok(Self { context })
+        Ok(Self {
+            context,
+            _model: PhantomData,
+        })
     }
 
     /// Check whether non-causal attention mask is needed before `llama_decode`.
@@ -337,7 +342,7 @@ impl MtmdContext {
     /// # Errors
     ///
     /// Returns `MtmdEncodeError::EncodeFailure` if encoding fails.
-    pub fn encode_chunk(&self, chunk: &MtmdInputChunk) -> Result<(), MtmdEncodeError> {
+    pub fn encode_chunk(&self, chunk: &MtmdInputChunk<'_>) -> Result<(), MtmdEncodeError> {
         let result = unsafe {
             koharu_llama_sys::mtmd_encode_chunk(self.context.as_ptr(), chunk.chunk.as_ptr())
         };
@@ -350,7 +355,7 @@ impl MtmdContext {
     }
 }
 
-impl Drop for MtmdContext {
+impl Drop for MtmdContext<'_> {
     fn drop(&mut self) {
         unsafe { koharu_llama_sys::mtmd_free(self.context.as_ptr()) }
     }
@@ -361,7 +366,7 @@ impl Drop for MtmdContext {
 /// Represents bitmap data for images or audio that can be processed
 /// by the multimodal system. For images, data is stored in RGB format.
 /// For audio, data is stored as PCM F32 samples.
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct MtmdBitmap {
     pub(crate) bitmap: NonNull<koharu_llama_sys::mtmd_bitmap>,
 }
@@ -401,7 +406,12 @@ impl MtmdBitmap {
     /// assert!(bitmap.is_ok());
     /// ```
     pub fn from_image_data(nx: u32, ny: u32, data: &[u8]) -> Result<Self, MtmdBitmapError> {
-        if data.len() != (nx * ny * 3) as usize {
+        let expected_bytes = u64::from(nx)
+            .checked_mul(u64::from(ny))
+            .and_then(|pixels| pixels.checked_mul(3))
+            .and_then(|bytes| usize::try_from(bytes).ok())
+            .ok_or(MtmdBitmapError::InvalidDataSize)?;
+        if data.len() != expected_bytes {
             return Err(MtmdBitmapError::InvalidDataSize);
         }
 
@@ -473,7 +483,7 @@ impl MtmdBitmap {
     ///
     /// This function is thread-safe.
     pub fn from_file(
-        ctx: &MtmdContext,
+        ctx: &MtmdContext<'_>,
         path: &str,
         placeholder: bool,
     ) -> Result<Self, MtmdBitmapError> {
@@ -526,7 +536,7 @@ impl MtmdBitmap {
     ///
     /// This function is thread-safe.
     pub fn from_buffer(
-        ctx: &MtmdContext,
+        ctx: &MtmdContext<'_>,
         data: &[u8],
         placeholder: bool,
     ) -> Result<Self, MtmdBitmapError> {
@@ -573,7 +583,11 @@ impl MtmdBitmap {
     pub fn data(&self) -> &[u8] {
         let ptr = unsafe { koharu_llama_sys::mtmd_bitmap_get_data(self.bitmap.as_ptr()) };
         let len = unsafe { koharu_llama_sys::mtmd_bitmap_get_n_bytes(self.bitmap.as_ptr()) };
-        unsafe { slice::from_raw_parts(ptr, len) }
+        if ptr.is_null() || len == 0 {
+            &[]
+        } else {
+            unsafe { slice::from_raw_parts(ptr, len) }
+        }
     }
 
     /// Check if this bitmap contains audio data (vs image data).
@@ -689,7 +703,7 @@ impl MtmdInputChunks {
 
     /// Get a chunk by index
     #[must_use]
-    pub fn get(&self, index: usize) -> Option<MtmdInputChunk> {
+    pub fn get(&self, index: usize) -> Option<MtmdInputChunk<'_>> {
         if index >= self.len() {
             return None;
         }
@@ -701,6 +715,7 @@ impl MtmdInputChunks {
         NonNull::new(chunk_ptr.cast_mut()).map(|ptr| MtmdInputChunk {
             chunk: ptr,
             owned: false,
+            _parent: PhantomData,
         })
     }
 
@@ -750,8 +765,8 @@ impl MtmdInputChunks {
     /// This function is NOT thread-safe.
     pub fn eval_chunks(
         &self,
-        mtmd_ctx: &MtmdContext,
-        llama_ctx: &LlamaContext,
+        mtmd_ctx: &MtmdContext<'_>,
+        llama_ctx: &LlamaContext<'_>,
         n_past: koharu_llama_sys::llama_pos,
         seq_id: koharu_llama_sys::llama_seq_id,
         n_batch: i32,
@@ -792,12 +807,13 @@ impl Drop for MtmdInputChunks {
 /// image tokens, or audio tokens. The chunk type determines what kind of
 /// data and operations are available.
 #[derive(Debug)]
-pub struct MtmdInputChunk {
+pub struct MtmdInputChunk<'a> {
     pub(crate) chunk: NonNull<koharu_llama_sys::mtmd_input_chunk>,
     owned: bool,
+    _parent: PhantomData<&'a MtmdInputChunks>,
 }
 
-impl MtmdInputChunk {
+impl MtmdInputChunk<'_> {
     /// Get the type of this chunk
     #[must_use]
     pub fn chunk_type(&self) -> MtmdInputChunkType {
@@ -882,14 +898,18 @@ impl MtmdInputChunk {
     /// # Errors
     ///
     /// Returns `MtmdInputChunkError::NullResult` if copying fails.
-    pub fn copy(&self) -> Result<Self, MtmdInputChunkError> {
+    pub fn copy(&self) -> Result<MtmdInputChunk<'static>, MtmdInputChunkError> {
         let chunk = unsafe { koharu_llama_sys::mtmd_input_chunk_copy(self.chunk.as_ptr()) };
         let chunk = NonNull::new(chunk).ok_or(MtmdInputChunkError::NullResult)?;
-        Ok(Self { chunk, owned: true })
+        Ok(MtmdInputChunk {
+            chunk,
+            owned: true,
+            _parent: PhantomData,
+        })
     }
 }
 
-impl Drop for MtmdInputChunk {
+impl Drop for MtmdInputChunk<'_> {
     fn drop(&mut self) {
         if self.owned {
             unsafe { koharu_llama_sys::mtmd_input_chunk_free(self.chunk.as_ptr()) }
@@ -999,4 +1019,23 @@ pub enum MtmdEvalError {
     /// Evaluation operation failed
     #[error("Eval failed with code: {0}")]
     EvalFailure(i32),
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn from_image_data_rejects_u32_multiplication_overflow() {
+        // 65536 * 65536 overflows u32 to 0; 64-bit checked multiplication must reject it.
+        assert!(matches!(
+            MtmdBitmap::from_image_data(65_536, 65_536, &[]),
+            Err(MtmdBitmapError::InvalidDataSize)
+        ));
+        // 40_000 * 40_000 * 3 = 4_800_000_000 > u32::MAX.
+        assert!(matches!(
+            MtmdBitmap::from_image_data(40_000, 40_000, &[]),
+            Err(MtmdBitmapError::InvalidDataSize)
+        ));
+    }
 }

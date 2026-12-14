@@ -520,34 +520,40 @@ extern "C" fn logs_to_trace(
     // newline terminated and limiting the slow-path of locks and/or heap allocations for other cases.
     use std::borrow::Borrow;
 
-    let log_state = unsafe { &*(data as *const log::State) };
-
-    if log_state.options.disabled {
+    if data.is_null() || text.is_null() {
         return;
     }
 
-    // If the log level is disabled, we can just return early
-    if !log_state.is_enabled_for_level(level) {
-        log_state.update_previous_level_for_disabled_log(level);
-        return;
-    }
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let log_state = unsafe { &*(data as *const log::State) };
 
-    let text = unsafe { std::ffi::CStr::from_ptr(text) };
-    let text = text.to_string_lossy();
-    let text: &str = text.borrow();
+        if log_state.options.disabled {
+            return;
+        }
 
-    // As best I can tell llama.cpp / ggml require all log format strings at call sites to have the '\n'.
-    // If it's missing, it means that you expect more logs via CONT (or there's a typo in the codebase). To
-    // distinguish typo from intentional support for CONT, we have to buffer until the next message comes in
-    // to know how to flush it.
+        // If the log level is disabled, we can just return early
+        if !log_state.is_enabled_for_level(level) {
+            log_state.update_previous_level_for_disabled_log(level);
+            return;
+        }
 
-    if level == koharu_llama_sys::GGML_LOG_LEVEL_CONT {
-        log_state.cont_buffered_log(text);
-    } else if text.ends_with('\n') {
-        log_state.emit_non_cont_line(level, text);
-    } else {
-        log_state.buffer_non_cont(level, text);
-    }
+        let text = unsafe { std::ffi::CStr::from_ptr(text) };
+        let text = text.to_string_lossy();
+        let text: &str = text.borrow();
+
+        // As best I can tell llama.cpp / ggml require all log format strings at call sites to have the '\n'.
+        // If it's missing, it means that you expect more logs via CONT (or there's a typo in the codebase). To
+        // distinguish typo from intentional support for CONT, we have to buffer until the next message comes in
+        // to know how to flush it.
+
+        if level == koharu_llama_sys::GGML_LOG_LEVEL_CONT {
+            log_state.cont_buffered_log(text);
+        } else if text.ends_with('\n') {
+            log_state.emit_non_cont_line(level, text);
+        } else {
+            log_state.buffer_non_cont(level, text);
+        }
+    }));
 }
 
 /// Redirect llama.cpp logs into tracing.

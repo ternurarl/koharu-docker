@@ -88,12 +88,12 @@ fn meta_for_level(
 ) -> (&'static Metadata<'static>, &'static OverridableFields) {
     match level {
         koharu_llama_sys::GGML_LOG_LEVEL_DEBUG => (&DEBUG_META, &DEBUG_FIELDS),
-        koharu_llama_sys::GGML_LOG_LEVEL_INFO => (&INFO_META, &INFO_FIELDS),
+        koharu_llama_sys::GGML_LOG_LEVEL_INFO | koharu_llama_sys::GGML_LOG_LEVEL_NONE => {
+            (&INFO_META, &INFO_FIELDS)
+        }
         koharu_llama_sys::GGML_LOG_LEVEL_WARN => (&WARN_META, &WARN_FIELDS),
         koharu_llama_sys::GGML_LOG_LEVEL_ERROR => (&ERROR_META, &ERROR_FIELDS),
-        _ => {
-            unreachable!("Illegal log level to be called here")
-        }
+        _ => (&WARN_META, &WARN_FIELDS),
     }
 }
 
@@ -117,47 +117,76 @@ impl State {
     }
 
     fn generate_log(target: Module, level: koharu_llama_sys::ggml_log_level, text: &str) {
-        // Annoying but tracing requires that the provided target name is a string literal and
-        // even &'static str isn't enough so we have to duplicate the generation AND we can't even
-        // extract the interrior module within llama.cpp/ggml to be able to propagate it forward.
-        // This happens because the target is part of a static variable injected by the macro that's
-        // initialized with said target.
+        match level {
+            koharu_llama_sys::GGML_LOG_LEVEL_NONE => {
+                // TODO: Support logging this to stdout directly via options?
+                tracing::info!(no_log_level = true, text);
+            }
+            koharu_llama_sys::GGML_LOG_LEVEL_DEBUG
+            | koharu_llama_sys::GGML_LOG_LEVEL_INFO
+            | koharu_llama_sys::GGML_LOG_LEVEL_WARN
+            | koharu_llama_sys::GGML_LOG_LEVEL_ERROR => {
+                // Annoying but tracing requires that the provided target name is a string literal and
+                // even &'static str isn't enough so we have to duplicate the generation AND we can't even
+                // extract the interrior module within llama.cpp/ggml to be able to propagate it forward.
+                // This happens because the target is part of a static variable injected by the macro that's
+                // initialized with said target.
+                let (module, text) = text
+                    .char_indices()
+                    .take_while(|(_, c)| c.is_ascii_lowercase() || *c == '_')
+                    .last()
+                    .and_then(|(pos, _)| {
+                        let next_two = text.get(pos + 1..pos + 3);
+                        if next_two == Some(": ") {
+                            let (sub_module, text) = text.split_at(pos + 1);
+                            let text = text.split_at(2).1;
+                            Some((Some(format!("{}::{sub_module}", target.name())), text))
+                        } else {
+                            None
+                        }
+                    })
+                    .unwrap_or((None, text));
 
-        let (module, text) = text
-            .char_indices()
-            .take_while(|(_, c)| c.is_ascii_lowercase() || *c == '_')
-            .last()
-            .and_then(|(pos, _)| {
-                let next_two = text.get(pos + 1..pos + 3);
-                if next_two == Some(": ") {
-                    let (sub_module, text) = text.split_at(pos + 1);
-                    let text = text.split_at(2).1;
-                    Some((Some(format!("{}::{sub_module}", target.name())), text))
-                } else {
-                    None
-                }
-            })
-            .unwrap_or((None, text));
+                let (meta, fields) = meta_for_level(level);
 
-        let (meta, fields) = meta_for_level(level);
+                tracing::dispatcher::get_default(|dispatcher| {
+                    dispatcher.event(&tracing::Event::new(
+                        meta,
+                        &meta.fields().value_set(&[
+                            (&fields.message, Some(&text as &dyn tracing::field::Value)),
+                            (
+                                &fields.target,
+                                module.as_ref().map(|s| s as &dyn tracing::field::Value),
+                            ),
+                        ]),
+                    ));
+                });
+            }
+            _ => {
+                tracing::warn!(
+                    level = level,
+                    text = text,
+                    origin = "crate",
+                    "Unknown llama.cpp log level"
+                );
+            }
+        }
+    }
 
-        tracing::dispatcher::get_default(|dispatcher| {
-            dispatcher.event(&tracing::Event::new(
-                meta,
-                &meta.fields().value_set(&[
-                    (&fields.message, Some(&text as &dyn tracing::field::Value)),
-                    (
-                        &fields.target,
-                        module.as_ref().map(|s| s as &dyn tracing::field::Value),
-                    ),
-                ]),
-            ));
-        });
+    fn load_previous_level(&self) -> koharu_llama_sys::ggml_log_level {
+        koharu_llama_sys::ggml_log_level::try_from(
+            self.previous_level
+                .load(std::sync::atomic::Ordering::Acquire),
+        )
+        .unwrap_or(koharu_llama_sys::GGML_LOG_LEVEL_NONE)
     }
 
     /// Append more text to the previously buffered log. The text may or may not end with a newline.
     pub(super) fn cont_buffered_log(&self, text: &str) {
-        let mut lock = self.buffered.lock().unwrap();
+        let mut lock = self
+            .buffered
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
 
         if let Some((previous_log_level, mut buffer)) = lock.take() {
             buffer.push_str(text);
@@ -169,18 +198,22 @@ impl State {
                 *lock = Some((previous_log_level, buffer));
             }
         } else {
-            let level = self
-                .previous_level
-                .load(std::sync::atomic::Ordering::Acquire)
-                .try_into()
-                .expect("stored log level no longer fits the native enum type");
+            let level = self.load_previous_level();
             tracing::warn!(
                 inferred_level = level,
                 text = text,
                 origin = "crate",
                 "llma.cpp sent out a CONT log without any previously buffered message"
             );
-            *lock = Some((level, text.to_string()));
+            if text.ends_with('\n') {
+                self.is_buffering
+                    .store(false, std::sync::atomic::Ordering::Release);
+                Self::generate_log(self.module, level, text);
+            } else {
+                self.is_buffering
+                    .store(true, std::sync::atomic::Ordering::Release);
+                *lock = Some((level, text.to_string()));
+            }
         }
     }
 
@@ -192,7 +225,7 @@ impl State {
         if let Some((previous_log_level, buffer)) = self
             .buffered
             .lock()
-            .unwrap()
+            .unwrap_or_else(|poison| poison.into_inner())
             .replace((level, text.to_string()))
         {
             tracing::warn!(
@@ -218,7 +251,11 @@ impl State {
         if self
             .is_buffering
             .swap(false, std::sync::atomic::Ordering::Acquire)
-            && let Some((buf_level, buf_text)) = self.buffered.lock().unwrap().take()
+            && let Some((buf_level, buf_text)) = self
+                .buffered
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner())
+                .take()
         {
             // This warning indicates a bug within llama.cpp
             tracing::warn!(
@@ -236,27 +273,7 @@ impl State {
         let (text, newline) = text.split_at(text.len() - 1);
         debug_assert_eq!(newline, "\n");
 
-        match level {
-            koharu_llama_sys::GGML_LOG_LEVEL_NONE => {
-                // TODO: Support logging this to stdout directly via options?
-                tracing::info!(no_log_level = true, text);
-            }
-            koharu_llama_sys::GGML_LOG_LEVEL_DEBUG
-            | koharu_llama_sys::GGML_LOG_LEVEL_INFO
-            | koharu_llama_sys::GGML_LOG_LEVEL_WARN
-            | koharu_llama_sys::GGML_LOG_LEVEL_ERROR => {
-                Self::generate_log(self.module, level, text)
-            }
-            koharu_llama_sys::GGML_LOG_LEVEL_CONT => unreachable!(),
-            _ => {
-                tracing::warn!(
-                    level = level,
-                    text = text,
-                    origin = "crate",
-                    "Unknown llama.cpp log level"
-                )
-            }
-        }
+        Self::generate_log(self.module, level, text);
     }
 
     pub(super) fn update_previous_level_for_disabled_log(
@@ -271,12 +288,9 @@ impl State {
 
     /// Checks whether the given log level is enabled by the current tracing subscriber.
     pub(super) fn is_enabled_for_level(&self, level: koharu_llama_sys::ggml_log_level) -> bool {
-        // CONT logs do not need to check if they are enabled.
+        // CONT logs inherit the previous message's log level.
         let level = if level == koharu_llama_sys::GGML_LOG_LEVEL_CONT {
-            self.previous_level
-                .load(std::sync::atomic::Ordering::Relaxed)
-                .try_into()
-                .expect("stored log level no longer fits the native enum type")
+            self.load_previous_level()
         } else {
             level
         };
@@ -395,5 +409,80 @@ mod tests {
 
         // Not sure where the extra \n comes from.
         assert_eq!(*logger.logs.lock().unwrap(), vec!["Hello world\n\n"]);
+    }
+
+    #[test]
+    fn logs_to_trace_handles_null_pointers_and_edge_levels() {
+        let _logger = create_logger(tracing::Level::INFO);
+        let mut log_state = Box::new(State::new(Module::LlamaCpp, LogOptions::default()));
+        let log_ptr = log_state.as_mut() as *mut State as *mut std::os::raw::c_void;
+
+        // Null pointers must return safely without UB.
+        logs_to_trace(
+            koharu_llama_sys::GGML_LOG_LEVEL_INFO,
+            std::ptr::null(),
+            log_ptr,
+        );
+        logs_to_trace(
+            koharu_llama_sys::GGML_LOG_LEVEL_INFO,
+            c"ignored\n".as_ptr(),
+            std::ptr::null_mut(),
+        );
+
+        // Initial CONT, NONE, and unknown log levels must not panic.
+        logs_to_trace(
+            koharu_llama_sys::GGML_LOG_LEVEL_CONT,
+            c"initial cont\n".as_ptr(),
+            log_ptr,
+        );
+        logs_to_trace(
+            koharu_llama_sys::GGML_LOG_LEVEL_NONE,
+            c"plain none\n".as_ptr(),
+            log_ptr,
+        );
+        logs_to_trace(
+            koharu_llama_sys::GGML_LOG_LEVEL_NONE,
+            c"buffered none ".as_ptr(),
+            log_ptr,
+        );
+        logs_to_trace(
+            koharu_llama_sys::GGML_LOG_LEVEL_CONT,
+            c"continued\n".as_ptr(),
+            log_ptr,
+        );
+        logs_to_trace(99, c"unknown level\n".as_ptr(), log_ptr);
+        logs_to_trace(99, c"buffered unknown".as_ptr(), log_ptr);
+        logs_to_trace(
+            koharu_llama_sys::GGML_LOG_LEVEL_INFO,
+            c"flush\n".as_ptr(),
+            log_ptr,
+        );
+    }
+
+    #[test]
+    fn logs_to_trace_catches_subscriber_panics() {
+        struct PanickingWriter;
+        impl std::io::Write for PanickingWriter {
+            fn write(&mut self, _buf: &[u8]) -> std::io::Result<usize> {
+                panic!("boom from tracing subscriber");
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let _guard = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::INFO)
+            .with_writer(|| PanickingWriter)
+            .finish()
+            .set_default();
+        let mut log_state = Box::new(State::new(Module::LlamaCpp, LogOptions::default()));
+        let log_ptr = log_state.as_mut() as *mut State as *mut std::os::raw::c_void;
+
+        logs_to_trace(
+            koharu_llama_sys::GGML_LOG_LEVEL_INFO,
+            c"trigger panic\n".as_ptr(),
+            log_ptr,
+        );
     }
 }

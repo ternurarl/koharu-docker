@@ -443,16 +443,14 @@ impl LlamaModel {
         special: bool,
         lstrip: Option<NonZeroU16>,
     ) -> Result<Vec<u8>, TokenToStringError> {
-        let string = CString::new(vec![b'*'; buffer_size]).expect("no null");
-        let len = string.as_bytes().len();
-        let len = c_int::try_from(len).expect("length fits into c_int");
-        let buf = string.into_raw();
+        let len = c_int::try_from(buffer_size).expect("length fits into c_int");
+        let mut bytes = vec![0u8; buffer_size];
         let lstrip = lstrip.map_or(0, |it| i32::from(it.get()));
         let size = unsafe {
             koharu_llama_sys::llama_token_to_piece(
                 self.vocab_ptr(),
                 token.0,
-                buf,
+                bytes.as_mut_ptr().cast::<c_char>(),
                 len,
                 lstrip,
                 special,
@@ -463,9 +461,12 @@ impl LlamaModel {
             0 => Err(TokenToStringError::UnknownTokenType),
             i if i.is_negative() => Err(TokenToStringError::InsufficientBufferSpace(i)),
             size => {
-                let string = unsafe { CString::from_raw(buf) };
-                let mut bytes = string.into_bytes();
                 let len = usize::try_from(size).expect("size is positive and fits into usize");
+                assert!(
+                    len <= bytes.len(),
+                    "llama_token_to_piece returned length {len} exceeding buffer size {}",
+                    bytes.len()
+                );
                 bytes.truncate(len);
                 Ok(bytes)
             }
@@ -545,33 +546,7 @@ impl LlamaModel {
             Special::Plaintext => false,
         };
 
-        let string = CString::new(vec![b'*'; buffer_size]).expect("no null");
-        let len = string.as_bytes().len();
-        let len = c_int::try_from(len).expect("length fits into c_int");
-        let buf = string.into_raw();
-        let lstrip = lstrip.map_or(0, |it| i32::from(it.get()));
-        let size = unsafe {
-            koharu_llama_sys::llama_token_to_piece(
-                self.vocab_ptr(),
-                token.0,
-                buf,
-                len,
-                lstrip,
-                special,
-            )
-        };
-
-        match size {
-            0 => Err(TokenToStringError::UnknownTokenType),
-            i if i.is_negative() => Err(TokenToStringError::InsufficientBufferSpace(i)),
-            size => {
-                let string = unsafe { CString::from_raw(buf) };
-                let mut bytes = string.into_bytes();
-                let len = usize::try_from(size).expect("size is positive and fits into usize");
-                bytes.truncate(len);
-                Ok(bytes)
-            }
-        }
+        self.token_to_piece_bytes(token, buffer_size, special, lstrip)
     }
     /// The number of tokens the model was trained on.
     ///
@@ -744,13 +719,11 @@ impl LlamaModel {
         &self,
         name: Option<&str>,
     ) -> Result<LlamaChatTemplate, ChatTemplateError> {
-        let name_cstr = name.map(CString::new);
-        let name_ptr = match name_cstr {
-            Some(Ok(name)) => name.as_ptr(),
-            _ => std::ptr::null(),
-        };
+        let name_cstr = name.map(CString::new).transpose()?;
+        let name_ptr = name_cstr.as_deref().map_or(std::ptr::null(), CStr::as_ptr);
         let result =
             unsafe { koharu_llama_sys::llama_model_chat_template(self.model.as_ptr(), name_ptr) };
+        drop(name_cstr);
 
         // Convert result to Rust String if not null
         if result.is_null() {

@@ -9,6 +9,7 @@ use std::{
     fmt::{Debug, Formatter},
     num::NonZeroU32,
     path::{Path, PathBuf},
+    ptr::NonNull,
     sync::{Mutex, OnceLock},
     time::Instant,
 };
@@ -39,10 +40,54 @@ use crate::Backend;
 const DEFAULT_MAX_UBATCH: u32 = 512;
 const CHAT_TEMPLATE_NAME: &str = "chat";
 
+/// Owns a heap-allocated `LlamaModel` together with an optional `MtmdContext`
+/// borrowing it, guaranteeing that `mtmd` is always dropped before `model`.
+struct ModelStorage {
+    mtmd: Option<Mutex<MtmdContext<'static>>>,
+    model: NonNull<LlamaModel>,
+}
+
+// SAFETY: `LlamaModel` and `Mutex<MtmdContext<'_>>` are `Send + Sync`.
+unsafe impl Send for ModelStorage {}
+unsafe impl Sync for ModelStorage {}
+
+impl ModelStorage {
+    fn new(
+        model: LlamaModel,
+        init_mtmd: impl FnOnce(&'static LlamaModel) -> Result<Option<MtmdContext<'static>>>,
+    ) -> Result<Self> {
+        let mut storage = Self {
+            mtmd: None,
+            model: NonNull::from(Box::leak(Box::new(model))),
+        };
+        // SAFETY: `storage.model` stays valid until `storage` is dropped, and
+        // `Drop` always clears `storage.mtmd` before freeing `storage.model`.
+        let mtmd = init_mtmd(unsafe { storage.model.as_ref() })?;
+        storage.mtmd = mtmd.map(Mutex::new);
+        Ok(storage)
+    }
+
+    fn model(&self) -> &LlamaModel {
+        // SAFETY: `self.model` remains valid and shared-borrowed for the lifetime of `self`.
+        unsafe { self.model.as_ref() }
+    }
+
+    fn mtmd(&self) -> Option<&Mutex<MtmdContext<'static>>> {
+        self.mtmd.as_ref()
+    }
+}
+
+impl Drop for ModelStorage {
+    fn drop(&mut self) {
+        self.mtmd = None;
+        // SAFETY: `self.model` came from `Box::leak(Box::new(...))` and no borrows remain.
+        unsafe { drop(Box::from_raw(self.model.as_ptr())) };
+    }
+}
+
 pub(super) struct Model {
     backend: &'static LlamaBackend,
-    model: LlamaModel,
-    mtmd: Option<Mutex<MtmdContext>>,
+    storage: ModelStorage,
     capabilities: Capabilities,
     eos_token: LlamaToken,
     chat_template: ChatTemplate,
@@ -52,7 +97,7 @@ pub(super) struct Model {
 impl Debug for Model {
     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Model")
-            .field("model", &self.model)
+            .field("model", self.storage.model())
             .field("capabilities", &self.capabilities)
             .finish_non_exhaustive()
     }
@@ -152,7 +197,9 @@ impl Model {
             .eos_token_id
             .map_or_else(|| model.token_eos(), LlamaToken::new);
         let chat_template = ChatTemplate::from_model(&model, eos_token)?;
-        let (mtmd, capabilities) = match options.mtmd {
+        let mtmd_options = options.mtmd;
+        let mut capabilities = Capabilities::default();
+        let storage = ModelStorage::new(model, |model_ref| match mtmd_options {
             Some(options) => {
                 ensure_file(&options.projector_path, "MTMD projector")?;
                 validate_image_token_range(options.image_min_tokens, options.image_max_tokens)?;
@@ -164,7 +211,7 @@ impl Model {
                 })?;
                 let mtmd = MtmdContext::init_from_file(
                     projector_path,
-                    &model,
+                    model_ref,
                     &MtmdContextParams {
                         use_gpu: device.backend != Backend::Cpu && backend.supports_gpu_offload(),
                         print_timings: false,
@@ -175,7 +222,7 @@ impl Model {
                     },
                 )
                 .context("failed to initialize MTMD projector")?;
-                let capabilities = Capabilities {
+                capabilities = Capabilities {
                     vision: mtmd.support_vision(),
                     audio: mtmd.support_audio(),
                     audio_sample_rate: mtmd.get_audio_sample_rate(),
@@ -184,23 +231,22 @@ impl Model {
                     capabilities.multimodal(),
                     "MTMD projector advertises neither vision nor audio support"
                 );
-                (Some(Mutex::new(mtmd)), capabilities)
+                Ok(Some(mtmd))
             }
-            None => (None, Capabilities::default()),
-        };
+            None => Ok(None),
+        })?;
 
         tracing::info!(
             path = %model_path.display(),
-            has_encoder = model.has_encoder(),
-            has_decoder = model.has_decoder(),
+            has_encoder = storage.model().has_encoder(),
+            has_decoder = storage.model().has_decoder(),
             vision = capabilities.vision,
             audio = capabilities.audio,
             "loaded llama.cpp model"
         );
         Ok(Self {
             backend,
-            model,
-            mtmd,
+            storage,
             capabilities,
             eos_token,
             chat_template,
@@ -213,11 +259,12 @@ impl Model {
     }
 
     pub(super) fn bos_token(&self) -> Result<String> {
-        token_text(&self.model, self.model.token_bos()).context("failed to decode model BOS token")
+        token_text(self.storage.model(), self.storage.model().token_bos())
+            .context("failed to decode model BOS token")
     }
 
     pub(super) fn eos_token(&self) -> Result<String> {
-        token_text(&self.model, self.eos_token).context("failed to decode model EOS token")
+        token_text(self.storage.model(), self.eos_token).context("failed to decode model EOS token")
     }
 
     pub(super) fn render_chat_prompt(
@@ -247,8 +294,8 @@ impl Model {
             None
         } else {
             Some(
-                self.mtmd
-                    .as_ref()
+                self.storage
+                    .mtmd()
                     .context("media input requires an MTMD projector")?
                     .lock()
                     .map_err(|_| anyhow::anyhow!("MTMD projector lock is poisoned"))?,
@@ -257,7 +304,8 @@ impl Model {
         let prepared = self.prepare_prompt(input, options.add_special, mtmd.as_deref())?;
         let context_config = context_config(&prepared, options)?;
         let mut context = self
-            .model
+            .storage
+            .model()
             .new_context(self.backend, context_config.params)
             .context("failed to create llama.cpp context")?;
         let mut sampler = self.build_sampler(options, json_schema, &prepared.history_tokens)?;
@@ -286,7 +334,8 @@ impl Model {
             }
 
             let piece = self
-                .model
+                .storage
+                .model()
                 .token_to_piece(next_token, &mut decoder, true, None)
                 .context("failed to decode generated token")?;
             text.push_str(&piece);
@@ -336,11 +385,12 @@ impl Model {
         &self,
         input: &Input<'_>,
         add_special: bool,
-        mtmd: Option<&MtmdContext>,
+        mtmd: Option<&MtmdContext<'_>>,
     ) -> Result<PreparedPrompt> {
         let Some(mtmd) = mtmd else {
             let tokens = self
-                .model
+                .storage
+                .model()
                 .str_to_token(
                     input.prompt(),
                     if add_special {
@@ -427,7 +477,7 @@ impl Model {
     fn prefill(
         &self,
         prepared: &PreparedPrompt,
-        mtmd: Option<&MtmdContext>,
+        mtmd: Option<&MtmdContext<'_>>,
         context: &mut LlamaContext<'_>,
         sampler: &mut LlamaSampler,
         n_batch: u32,
@@ -438,7 +488,7 @@ impl Model {
                 batch
                     .add_sequence(tokens, 0, false)
                     .context("failed to build prompt batch")?;
-                if self.model.has_encoder() {
+                if self.storage.model().has_encoder() {
                     context
                         .encode(&mut batch)
                         .context("failed to encode prompt batch")?;
@@ -463,7 +513,7 @@ impl Model {
                         true,
                     )
                     .context("failed to evaluate multimodal prompt")?;
-                if self.model.has_encoder() {
+                if self.storage.model().has_encoder() {
                     self.start_decoder(context, sampler)
                 } else {
                     Ok((sampler.sample(context, -1), past))
@@ -477,11 +527,11 @@ impl Model {
         context: &mut LlamaContext<'_>,
         sampler: &mut LlamaSampler,
     ) -> Result<(LlamaToken, i32)> {
-        let decoder_start = self.model.decode_start_token();
+        let decoder_start = self.storage.model().decode_start_token();
         let decoder_start = if decoder_start.0 >= 0 {
             decoder_start
         } else {
-            self.model.token_bos()
+            self.storage.model().token_bos()
         };
         ensure!(
             decoder_start.0 >= 0,
@@ -521,7 +571,7 @@ impl Model {
             let factory = self
                 .llguidance_factory
                 .get_or_init(|| {
-                    let tok_env = LlamaSampler::llguidance_tok_env(&self.model);
+                    let tok_env = LlamaSampler::llguidance_tok_env(self.storage.model());
                     ParserFactory::new_simple(&tok_env).map_err(|error| error.to_string())
                 })
                 .as_ref()
@@ -541,7 +591,7 @@ impl Model {
         let has_presence = options.presence_penalty.abs() >= f32::EPSILON;
         if has_repeat || has_frequency || has_presence {
             let mut penalties = LlamaSampler::penalties(
-                &self.model,
+                self.storage.model(),
                 options.repeat_last_n,
                 if has_repeat {
                     options.repeat_penalty
@@ -576,7 +626,7 @@ impl Model {
     }
 
     fn should_stop(&self, token: LlamaToken) -> bool {
-        token == self.eos_token || self.model.is_eog_token(token)
+        token == self.eos_token || self.storage.model().is_eog_token(token)
     }
 }
 

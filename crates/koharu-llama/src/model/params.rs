@@ -2,7 +2,7 @@
 
 use crate::LlamaCppError;
 use crate::model::params::kv_overrides::KvOverrides;
-use std::ffi::{CStr, c_char, c_void};
+use std::ffi::{CStr, CString, c_char, c_void};
 use std::fmt::{Debug, Formatter};
 use std::pin::Pin;
 use std::ptr::null;
@@ -172,6 +172,7 @@ pub struct LlamaModelParams {
     pub(crate) params: koharu_llama_sys::llama_model_params,
     kv_overrides: Vec<koharu_llama_sys::llama_model_kv_override>,
     buft_overrides: Vec<koharu_llama_sys::llama_model_tensor_buft_override>,
+    buft_override_patterns: Vec<CString>,
     devices: Pin<Box<[koharu_llama_sys::ggml_backend_dev_t; LLAMA_CPP_MAX_DEVICES]>>,
     progress_callback: Option<Box<dyn FnMut(f32) -> bool>>,
 }
@@ -236,7 +237,7 @@ impl LlamaModelParams {
     ) {
         let kv_override = self
             .kv_overrides
-            .get_mut(0)
+            .last_mut()
             .expect("kv_overrides did not have a next allocated");
 
         assert_eq!(kv_override.key[0], 0, "last kv_override was not empty");
@@ -277,10 +278,23 @@ impl LlamaModelParams {
 
     /// Appends a buffer type override to the model parameters, to move layers matching pattern to CPU.
     /// It must be pinned as this creates a self-referential struct.
-    pub fn add_cpu_buft_override(mut self: Pin<&mut Self>, key: &CStr) {
+    pub fn add_cpu_buft_override(self: Pin<&mut Self>, key: &CStr) {
+        let buft = unsafe { koharu_llama_sys::ggml_backend_cpu_buffer_type() };
+        self.push_buft_override(key, buft);
+    }
+
+    fn push_buft_override(
+        mut self: Pin<&mut Self>,
+        key: &CStr,
+        buft: koharu_llama_sys::ggml_backend_buffer_type_t,
+    ) {
+        let owned = key.to_owned();
+        let pattern_ptr = owned.as_ptr();
+        self.buft_override_patterns.push(owned);
+
         let buft_override = self
             .buft_overrides
-            .get_mut(0)
+            .last_mut()
             .expect("buft_overrides did not have a next allocated");
 
         assert!(
@@ -288,13 +302,8 @@ impl LlamaModelParams {
             "last buft_override was not empty"
         );
 
-        // There should be some way to do this without iterating over everything.
-        for &c in key.to_bytes_with_nul().iter() {
-            c_char::try_from(c).expect("invalid character in key");
-        }
-
-        buft_override.pattern = key.as_ptr();
-        buft_override.buft = unsafe { koharu_llama_sys::ggml_backend_cpu_buffer_type() };
+        buft_override.pattern = pattern_ptr;
+        buft_override.buft = buft;
 
         // set to null pointer for panic safety (as push may move the vector, invalidating the pointer)
         self.params.tensor_buft_overrides = null();
@@ -323,9 +332,8 @@ impl LlamaModelParams {
             .iter()
             .filter(|o| !o.pattern.is_null())
             .map(|o| {
-                // SAFETY: the setter accepts a NUL-terminated `CStr`. Its callers must keep that
-                // string alive for at least as long as these params; every in-tree caller passes a
-                // static literal.
+                // SAFETY: each non-null pattern points to an owned `CString` stored in
+                // `self.buft_override_patterns` for the lifetime of `self`.
                 unsafe { CStr::from_ptr(o.pattern) }
                     .to_string_lossy()
                     .into_owned()
@@ -545,8 +553,61 @@ impl Default for LlamaModelParams {
                 pattern: std::ptr::null(),
                 buft: std::ptr::null_mut(),
             }],
+            buft_override_patterns: Vec::new(),
             devices: Box::pin([std::ptr::null_mut(); 16]),
             progress_callback: None,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::pin::pin;
+
+    use super::*;
+
+    #[test]
+    fn buft_override_owns_pattern_strings_and_supports_multiple_appends() {
+        let mut params = pin!(LlamaModelParams {
+            params: unsafe { std::mem::zeroed() },
+            kv_overrides: vec![koharu_llama_sys::llama_model_kv_override {
+                key: [0; 128],
+                tag: 0,
+                __bindgen_anon_1: koharu_llama_sys::llama_model_kv_override__bindgen_ty_1 {
+                    val_i64: 0,
+                },
+            }],
+            buft_overrides: vec![koharu_llama_sys::llama_model_tensor_buft_override {
+                pattern: std::ptr::null(),
+                buft: std::ptr::null_mut(),
+            }],
+            buft_override_patterns: Vec::new(),
+            devices: Box::pin([std::ptr::null_mut(); 16]),
+            progress_callback: None,
+        });
+
+        {
+            let first = CString::new(r"\.ffn_up").unwrap();
+            params
+                .as_mut()
+                .push_buft_override(&first, std::ptr::null_mut());
+        }
+        {
+            let second = CString::new(r"\.ffn_down").unwrap();
+            params
+                .as_mut()
+                .push_buft_override(&second, std::ptr::null_mut());
+        }
+
+        assert_eq!(
+            params.tensor_buft_override_patterns(),
+            vec![r"\.ffn_up".to_string(), r"\.ffn_down".to_string()]
+        );
+        assert_eq!(params.buft_overrides.len(), 3);
+        assert!(params.buft_overrides[2].pattern.is_null());
+        assert_eq!(
+            params.params.tensor_buft_overrides,
+            params.buft_overrides.as_ptr()
+        );
     }
 }

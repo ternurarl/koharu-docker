@@ -312,6 +312,7 @@ impl<'model> LlamaContext<'model> {
         );
 
         let data = unsafe { koharu_llama_sys::llama_get_logits_ith(self.context.as_ptr(), i) };
+        assert!(!data.is_null(), "logits data for token {i} is null");
         let len = usize::try_from(self.model.n_vocab()).expect("n_vocab does not fit into a usize");
 
         unsafe { slice::from_raw_parts(data, len) }
