@@ -4623,6 +4623,7 @@ dependencies = [
  "atomicwrites",
  "dirs 7.0.0",
  "serde",
+ "serde_json",
  "tempfile",
  "tokio",
  "toml 1.1.6+spec-1.1.0",
@@ -4764,6 +4765,7 @@ dependencies = [
  "tokio-rayon",
  "toml 1.1.6+spec-1.1.0",
  "tracing",
+ "tracing-subscriber",
  "windows 0.62.2",
 ]
 
@@ -4836,6 +4838,7 @@ dependencies = [
  "parking_lot",
  "serde",
  "serde_json",
+ "tempfile",
  "tokio",
  "tokio-stream",
  "tower-http",

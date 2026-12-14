@@ -185,6 +185,7 @@ impl Arguments {
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    koharu_pipeline::init_tracing();
     let arguments = Arguments::parse();
     arguments.validate()?;
     let device = initialize_with_retry(arguments.cpu).await;

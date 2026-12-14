@@ -5,6 +5,9 @@
 //! runs the pipeline, writes the committed patches back, releases its models
 //! and image cache, and exits. The exit is the resource boundary: the
 //! operating system reclaims the mappings the model runtimes retain.
+//!
+//! Standard output carries the frame protocol and nothing else. Every log
+//! record goes to standard error, which the parent inherits.
 
 use std::path::PathBuf;
 
@@ -12,6 +15,7 @@ use anyhow::{Context as _, Result};
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    koharu_pipeline::init_tracing();
     let mut arguments = std::env::args_os().skip(1);
     let project = arguments
         .next()
