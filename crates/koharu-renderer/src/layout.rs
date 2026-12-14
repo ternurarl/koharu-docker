@@ -139,7 +139,7 @@ struct LineProfile {
     /// Available extent on the inline axis: X for horizontal text, Y for vertical text.
     width: f32,
     center_offset: f32,
-    block_baseline: f32,
+    block_baseline: Option<f32>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -755,10 +755,10 @@ impl<'a> TextLayout<'a> {
                     self.comic_balloon
                         .as_ref()
                         .and_then(|_| line_profiles.get(i))
-                        .map_or(
+                        .and_then(|profile| profile.block_baseline)
+                        .unwrap_or(
                             (line_count.saturating_sub(1) as f32 - i as f32) * line_height
                                 + line_height * 0.5,
-                            |profile| profile.block_baseline,
                         ),
                     ascent,
                 ),
@@ -767,9 +767,8 @@ impl<'a> TextLayout<'a> {
                         .comic_balloon
                         .as_ref()
                         .and_then(|_| line_profiles.get(i))
-                        .map_or(ascent + i as f32 * line_height, |profile| {
-                            profile.block_baseline
-                        });
+                        .and_then(|profile| profile.block_baseline)
+                        .unwrap_or(ascent + i as f32 * line_height);
                     (0.0, y)
                 }
             };
@@ -861,7 +860,12 @@ impl<'a> TextLayout<'a> {
                 }
             }
 
-            if let Some(balloon) = &self.comic_balloon {
+            if let Some(balloon) = &self.comic_balloon
+                && !line_profiles.is_empty()
+                && line_profiles
+                    .iter()
+                    .all(|profile| profile.block_baseline.is_some())
+            {
                 let inline_offset = line_profiles
                     .first()
                     .map_or(0.0, |profile| profile.center_offset);
@@ -927,6 +931,7 @@ impl<'a> TextLayout<'a> {
 
                     let glyph_id = skrifa::GlyphId::new(glyph.glyph_id);
                     if let Some(bounds) = glyph_metrics.bounds(glyph_id) {
+                        let (x_min, y_min, x_max, y_max) = glyph_ink_bounds(bounds, glyph.rotate);
                         if self.writing_mode.is_vertical() {
                             let synthetic_pad = glyph
                                 .font
@@ -937,11 +942,11 @@ impl<'a> TextLayout<'a> {
                                 } else {
                                     0.0
                                 };
-                            minimum = minimum.min(glyph.x_offset + bounds.x_min - synthetic_pad);
-                            maximum = maximum.max(glyph.x_offset + bounds.x_max + synthetic_pad);
+                            minimum = minimum.min(glyph.x_offset + x_min - synthetic_pad);
+                            maximum = maximum.max(glyph.x_offset + x_max + synthetic_pad);
                         } else {
-                            minimum = minimum.min(-glyph.y_offset - bounds.y_max);
-                            maximum = maximum.max(-glyph.y_offset - bounds.y_min);
+                            minimum = minimum.min(-glyph.y_offset - y_max);
+                            maximum = maximum.max(-glyph.y_offset - y_min);
                         }
                     }
                 }
@@ -985,7 +990,7 @@ impl<'a> TextLayout<'a> {
                 line_profiles.push(LineProfile {
                     width: max_extent,
                     center_offset: 0.0,
-                    block_baseline: 0.0,
+                    block_baseline: None,
                 });
             }
             return false;
@@ -1022,7 +1027,7 @@ impl<'a> TextLayout<'a> {
                 profiles: vec![LineProfile {
                     width: measures.iter().map(|measure| measure.advance).sum(),
                     center_offset: 0.0,
-                    block_baseline: 0.0,
+                    block_baseline: None,
                 }],
                 overflowed: false,
                 cost: 0.0,
@@ -1078,7 +1083,7 @@ impl<'a> TextLayout<'a> {
                     .unwrap_or(LineProfile {
                         width: max_extent,
                         center_offset: 0.0,
-                        block_baseline: 0.0,
+                        block_baseline: None,
                     }),
             );
             start = end;
@@ -1166,8 +1171,9 @@ impl<'a> TextLayout<'a> {
 
                 let gid = skrifa::GlyphId::new(g.glyph_id);
                 if let Some(b) = glyph_metrics.bounds(gid) {
-                    let x0 = x + g.x_offset + b.x_min;
-                    let x1 = x + g.x_offset + b.x_max;
+                    let (b_x_min, b_y_min, b_x_max, b_y_max) = glyph_ink_bounds(b, g.rotate);
+                    let x0 = x + g.x_offset + b_x_min;
+                    let x1 = x + g.x_offset + b_x_max;
                     let synthetic_pad = g.font.synthetic_skew().map_or(0.0, |_| font_size * 0.25)
                         + if g.font.synthetic_bold() {
                             font_size * 0.05
@@ -1177,8 +1183,8 @@ impl<'a> TextLayout<'a> {
 
                     // `b` is in a Y-up font coordinate system. Our layout coordinates are Y-down
                     // while screen-space Y grows downward, so we flip by subtracting.
-                    let y0 = (y - g.y_offset) - b.y_max;
-                    let y1 = (y - g.y_offset) - b.y_min;
+                    let y0 = (y - g.y_offset) - b_y_max;
+                    let y1 = (y - g.y_offset) - b_y_min;
 
                     min_x = min_x.min(x0 - synthetic_pad).min(x1 - synthetic_pad);
                     max_x = max_x.max(x0 + synthetic_pad).max(x1 + synthetic_pad);
@@ -1286,10 +1292,7 @@ impl<'a> TextLayout<'a> {
                 continue;
             };
 
-            // A quarter turn clockwise maps (x, y) to (-y, x), so the rotated
-            // ink spans (-y_max, -y_min) across and (x_min, x_max) down.
-            let (new_x_min, new_x_max) = (-bounds.y_max, -bounds.y_min);
-            let (new_y_min, new_y_max) = (bounds.x_min, bounds.x_max);
+            let (new_x_min, new_y_min, new_x_max, new_y_max) = glyph_ink_bounds(bounds, true);
             glyph.rotate = true;
             glyph.x_offset = centered_x_offset(new_x_min, new_x_max);
             glyph.y_offset = glyph.y_advance * 0.5 - (new_y_min + new_y_max) * 0.5;
@@ -1506,7 +1509,7 @@ fn optimal_uniform_line_breaks(
             profiles: vec![LineProfile {
                 width: max_extent,
                 center_offset: 0.0,
-                block_baseline: 0.0,
+                block_baseline: None,
             }],
             overflowed: false,
             cost: 0.0,
@@ -1558,7 +1561,7 @@ fn optimal_uniform_line_breaks(
             profiles: vec![LineProfile {
                 width: max_extent,
                 center_offset: 0.0,
-                block_baseline: 0.0,
+                block_baseline: None,
             }],
             overflowed: segments.iter().map(|segment| segment.advance).sum::<f32>()
                 - segments
@@ -1579,7 +1582,7 @@ fn optimal_uniform_line_breaks(
                 profiles: vec![LineProfile {
                     width: max_extent,
                     center_offset: 0.0,
-                    block_baseline: 0.0,
+                    block_baseline: None,
                 }],
                 overflowed: true,
                 cost: f32::INFINITY,
@@ -1593,7 +1596,7 @@ fn optimal_uniform_line_breaks(
         LineProfile {
             width: max_extent,
             center_offset: 0.0,
-            block_baseline: 0.0,
+            block_baseline: None,
         };
         breaks.len()
     ];
@@ -1947,7 +1950,7 @@ impl ComicBalloon {
                 (half_width > 0.0).then_some(LineProfile {
                     width: half_width * 2.0,
                     center_offset: shared_center - inline_center,
-                    block_baseline,
+                    block_baseline: Some(block_baseline),
                 })
             })
             .collect()
@@ -2096,6 +2099,16 @@ fn line_break_badness(line_advance: f32, max_extent: f32) -> f32 {
 /// rotates them and the font need not carry a vertical form. The bundled
 /// western face maps U+2026 but has no `vert`/`vrt2`, so without this the
 /// vertical line shows a row of dots lying across it.
+fn glyph_ink_bounds(bounds: skrifa::metrics::BoundingBox, rotate: bool) -> (f32, f32, f32, f32) {
+    if rotate {
+        // Matches Vello's `Affine::rotate(FRAC_PI_2)` in font Y-up coordinates:
+        // (x, y) -> (-y, x), so X spans [-y_max, -y_min] and Y spans [x_min, x_max].
+        (-bounds.y_max, bounds.x_min, -bounds.y_min, bounds.x_max)
+    } else {
+        (bounds.x_min, bounds.y_min, bounds.x_max, bounds.y_max)
+    }
+}
+
 fn vertical_rotation(character: char) -> bool {
     matches!(
         character,
@@ -2612,8 +2625,8 @@ mod tests {
             )
             .unwrap();
 
-        assert!((profiles[0].block_baseline - 80.0).abs() < 0.01);
-        assert!((profiles[2].block_baseline - 120.0).abs() < 0.01);
+        assert!((profiles[0].block_baseline.unwrap() - 80.0).abs() < 0.01);
+        assert!((profiles[2].block_baseline.unwrap() - 120.0).abs() < 0.01);
         assert!(profiles.iter().all(|profile| profile.width <= 50.01));
     }
 
@@ -2640,8 +2653,8 @@ mod tests {
             )
             .unwrap();
 
-        assert!((profiles[0].block_baseline - 80.0).abs() < 0.01);
-        assert!((profiles[2].block_baseline - 120.0).abs() < 0.01);
+        assert!((profiles[0].block_baseline.unwrap() - 80.0).abs() < 0.01);
+        assert!((profiles[2].block_baseline.unwrap() - 120.0).abs() < 0.01);
     }
 
     #[test]
@@ -2660,7 +2673,7 @@ mod tests {
             balloon.line_profile_candidates(WritingMode::Horizontal, 5, 20.0, line_ink, 0.0, 0.0);
 
         assert_eq!(candidates.len(), 1);
-        assert!((candidates[0][0].block_baseline - 40.0).abs() < 0.01);
+        assert!((candidates[0][0].block_baseline.unwrap() - 40.0).abs() < 0.01);
     }
 
     #[test]
@@ -3059,12 +3072,12 @@ mod tests {
             LineProfile {
                 width: 50.0,
                 center_offset: 0.0,
-                block_baseline: 0.0,
+                block_baseline: None,
             },
             LineProfile {
                 width: 25.0,
                 center_offset: 0.0,
-                block_baseline: 0.0,
+                block_baseline: None,
             },
         ];
 
@@ -3690,5 +3703,93 @@ mod tests {
                 "{character:?} is not class R"
             );
         }
+    }
+
+    #[test]
+    fn comic_balloon_overflow_fallback_steps_baselines_by_line_height() -> anyhow::Result<()> {
+        let font = any_system_font();
+        let font_size = 16.0;
+        let line_height_ratio = 1.25;
+        let expected_step = font_size * line_height_ratio;
+
+        let horizontal = TextLayout::new(&font)
+            .with_font_size(font_size)
+            .with_line_height(line_height_ratio)
+            .with_max_width(40.0)
+            .with_max_height(10.0)
+            .with_comic_balloon(40.0, 10.0, Vec::new(), 4.0)
+            .run("First line\nSecond line\nThird line")?;
+        assert!(horizontal.overflowed());
+        assert!(
+            horizontal.lines.len() >= 3,
+            "expected multi-line overflow fallback, got {} lines",
+            horizontal.lines.len()
+        );
+        for pair in horizontal.lines.windows(2) {
+            assert_approx_eq(pair[1].baseline.1 - pair[0].baseline.1, expected_step);
+        }
+        assert_approx_eq(horizontal.placement_offset_y(), 0.0);
+
+        let vertical = TextLayout::new(&font)
+            .with_writing_mode(WritingMode::VerticalRl)
+            .with_font_size(font_size)
+            .with_line_height(line_height_ratio)
+            .with_max_width(10.0)
+            .with_max_height(40.0)
+            .with_comic_balloon(10.0, 40.0, Vec::new(), 4.0)
+            .run("A\nB\nC")?;
+        assert!(vertical.overflowed());
+        assert_eq!(vertical.lines.len(), 3);
+        for pair in vertical.lines.windows(2) {
+            assert_approx_eq(pair[0].baseline.0 - pair[1].baseline.0, expected_step);
+        }
+        assert_approx_eq(vertical.placement_offset_x(), 0.0);
+        Ok(())
+    }
+
+    #[test]
+    fn rotated_vertical_punctuation_uses_rotated_ink_bounds() -> anyhow::Result<()> {
+        let Some(font) = font_without_vertical_ellipsis() else {
+            panic!("no system font keeps the upright ellipsis in vertical text");
+        };
+        for sample in ["\u{2026}", "\u{2014}"] {
+            let horizontal = TextLayout::new(&font)
+                .with_font_size(48.0)
+                .with_writing_mode(WritingMode::Horizontal)
+                .run(sample)?;
+            let vertical = TextLayout::new(&font)
+                .with_font_size(48.0)
+                .with_writing_mode(WritingMode::VerticalRl)
+                .run(sample)?;
+            assert!(
+                vertical.lines[0].glyphs.iter().all(|glyph| glyph.rotate),
+                "expected {sample:?} to rotate"
+            );
+            assert!(
+                horizontal.width > horizontal.height,
+                "horizontal {sample:?} should be wider than tall: {}x{}",
+                horizontal.width,
+                horizontal.height
+            );
+            assert!(
+                vertical.height > vertical.width,
+                "rotated vertical {sample:?} should be taller than wide: {}x{}",
+                vertical.width,
+                vertical.height
+            );
+            assert!(
+                (vertical.width - horizontal.height).abs() < 1.0,
+                "rotated width ({}) should match horizontal height ({}) for {sample:?}",
+                vertical.width,
+                horizontal.height
+            );
+            assert!(
+                (vertical.height - horizontal.width).abs() < 1.0,
+                "rotated height ({}) should match horizontal width ({}) for {sample:?}",
+                vertical.height,
+                horizontal.width
+            );
+        }
+        Ok(())
     }
 }

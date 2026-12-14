@@ -694,15 +694,20 @@ impl Fonts {
         language: Option<&str>,
     ) -> Result<Vec<Font>> {
         let mut families = Vec::with_capacity(theme_families.len() + 2);
-        if let Some(preferred) = preferred_font.filter(|value| !value.trim().is_empty()) {
+        if let Some(preferred) = preferred_font
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+        {
             families.push(preferred.to_owned());
         }
         for family in theme_families {
-            if !families
-                .iter()
-                .any(|value| value.eq_ignore_ascii_case(family))
+            let family = family.trim();
+            if !family.is_empty()
+                && !families
+                    .iter()
+                    .any(|value| value.eq_ignore_ascii_case(family))
             {
-                families.push(family.clone());
+                families.push(family.to_owned());
             }
         }
         if !families
@@ -728,32 +733,60 @@ impl Fonts {
             .system
             .get()
             .context("font system was not prepared before shaping")?;
-        let bundled = if let Some(family) = families
-            .first()
-            .filter(|family| system.lock().collection.family_by_name(family).is_none())
-            && let Some(catalog) = self.catalog.get()
-        {
-            if let Some(face) = catalog.select(family, attributes) {
-                self.cache.lock().get(&face.post_script_name)
-            } else {
-                None
-            }
-        } else {
-            None
+        let (system_families, system_result) = {
+            let mut system = system.lock();
+            let system_families = families
+                .iter()
+                .map(|family| {
+                    let id = system.collection.family_by_name(family).map(|f| f.id());
+                    id.and_then(|id| system.collection.family_name(id))
+                        .map(str::to_owned)
+                })
+                .collect::<Vec<_>>();
+            let system_result = system.resolve_with_fallback_families(
+                &families,
+                symbol_fallback_families(),
+                attributes,
+                &fontique_scripts(text),
+                language,
+            );
+            (system_families, system_result)
+        };
+        let (system_resolved, system_error) = match system_result {
+            Ok(fonts) => (fonts, None),
+            Err(error) => (Vec::new(), Some(error)),
         };
 
-        let mut resolved = system.lock().resolve_with_fallback_families(
-            &families,
-            symbol_fallback_families(),
-            attributes,
-            &fontique_scripts(text),
-            language,
-        )?;
-        if let Some(font) = bundled {
-            resolved.retain(|candidate| {
-                candidate.data.id() != font.data.id() || candidate.index != font.index
-            });
-            resolved.insert(0, font);
+        let mut resolved = Vec::with_capacity(system_resolved.len() + families.len());
+        let mut seen = HashSet::new();
+        let mut push_unique = |font: Font| {
+            if seen.insert((font.data.id(), font.index)) {
+                resolved.push(font);
+            }
+        };
+
+        let catalog = self.catalog.get();
+        for (family, system_family) in families.iter().zip(system_families.iter()) {
+            if let Some(system_family) = system_family {
+                for candidate in &system_resolved {
+                    if candidate.family_name().eq_ignore_ascii_case(system_family) {
+                        push_unique(candidate.clone());
+                    }
+                }
+            } else if let Some(catalog) = catalog
+                && let Some(face) = catalog.select(family, attributes)
+                && let Some(font) = self.cache.lock().get(&face.post_script_name)
+            {
+                push_unique(font);
+            }
+        }
+        for candidate in system_resolved {
+            push_unique(candidate);
+        }
+        if resolved.is_empty() {
+            return Err(
+                system_error.unwrap_or_else(|| anyhow::anyhow!("no usable fonts are installed"))
+            );
         }
         Ok(resolved)
     }
@@ -786,10 +819,10 @@ impl Fonts {
     }
 
     pub(crate) async fn prepare(&self, requests: &[FontRequest]) -> Result<()> {
+        let system = self.ensure_system().await?;
         if requests.is_empty() {
             return Ok(());
         }
-        let system = self.ensure_system().await?;
         let missing = {
             let mut system = system.lock();
             requests
@@ -1291,5 +1324,109 @@ mod tests {
                 maximum: 100
             })
         );
+    }
+
+    #[tokio::test]
+    async fn prepare_initializes_font_system_when_requests_are_empty() {
+        let fonts = Fonts::new();
+        assert!(!fonts.is_system_initialized());
+
+        fonts.prepare(&[]).await.expect("prepare succeeds");
+        assert!(fonts.is_system_initialized());
+
+        let resolved = fonts
+            .resolve(None, None, None, &[], "Hello", None)
+            .expect("empty font_families still resolves a usable font");
+        assert!(!resolved.is_empty());
+    }
+
+    #[tokio::test]
+    async fn resolve_includes_non_first_bundled_fonts_in_requested_order() {
+        let fonts = Fonts::new();
+        fonts.prepare(&[]).await.expect("system initializes");
+
+        let mut system = FontSystem::new();
+        let base_font = system.first_font().expect("system font");
+        let bundled_a = Font {
+            family_name: "CCWildWords-Test".to_owned(),
+            post_script_name: "CCWildWords-Test-Regular".to_owned(),
+            data: Blob::from(base_font.data().to_vec()),
+            ..base_font.clone()
+        };
+        let bundled_b = Font {
+            family_name: "Adobe 黑体 Std".to_owned(),
+            post_script_name: "AdobeHeitiStd-Regular".to_owned(),
+            data: Blob::from(base_font.data().to_vec()),
+            ..base_font.clone()
+        };
+
+        let index = serde_json::from_str::<CatalogIndex>(
+            r#"{
+                "schema_version": 3,
+                "families": [
+                    {
+                        "family_name": "CCWildWords-Test",
+                        "weights": [{
+                            "weight": 400,
+                            "fonts": [{
+                                "file_name": "CCWildWords.ttf",
+                                "postscript_name": "CCWildWords-Test-Regular",
+                                "style": "normal",
+                                "width": 1.0,
+                                "preview": { "file": "previews/a.webp" }
+                            }]
+                        }]
+                    },
+                    {
+                        "family_name": "Adobe 黑体 Std",
+                        "weights": [{
+                            "weight": 400,
+                            "fonts": [{
+                                "file_name": "AdobeHeitiStd.otf",
+                                "postscript_name": "AdobeHeitiStd-Regular",
+                                "style": "normal",
+                                "width": 1.0,
+                                "preview": { "file": "previews/b.webp" }
+                            }]
+                        }]
+                    }
+                ]
+            }"#,
+        )
+        .expect("fixture deserializes");
+        let _ = fonts.catalog.set(Arc::new(FontCatalog::from_index(index)));
+        {
+            let mut cache = fonts.cache.lock();
+            cache.insert(bundled_a.post_script_name().to_owned(), bundled_a);
+            cache.insert(bundled_b.post_script_name().to_owned(), bundled_b);
+        }
+
+        let resolved = fonts
+            .resolve(
+                None,
+                None,
+                None,
+                &["CCWildWords-Test".to_owned(), "Adobe 黑体 Std".to_owned()],
+                "你好",
+                Some("zh"),
+            )
+            .expect("bundled fallback chain resolves");
+        assert!(resolved.len() >= 2);
+        assert_eq!(resolved[0].family_name(), "CCWildWords-Test");
+        assert_eq!(resolved[1].family_name(), "Adobe 黑体 Std");
+
+        let with_system_first = fonts
+            .resolve(
+                Some(base_font.family_name()),
+                None,
+                None,
+                &["Adobe 黑体 Std".to_owned()],
+                "你好",
+                Some("zh"),
+            )
+            .expect("system primary + bundled fallback resolves");
+        assert!(with_system_first.len() >= 2);
+        assert_eq!(with_system_first[0].family_name(), base_font.family_name());
+        assert_eq!(with_system_first[1].family_name(), "Adobe 黑体 Std");
     }
 }

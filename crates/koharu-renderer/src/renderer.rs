@@ -314,12 +314,17 @@ impl Renderer {
             clock
         };
 
-        let font_requests = font_requests(&pending);
-        self.inner
-            .fonts
-            .prepare(&font_requests)
-            .await
-            .map_err(Error::FontResource)?;
+        let has_pending_text = pending
+            .iter()
+            .any(|(_, descriptor)| matches!(descriptor, NodeDescriptor::Text(_)));
+        if has_pending_text {
+            let font_requests = font_requests(&pending);
+            self.inner
+                .fonts
+                .prepare(&font_requests)
+                .await
+                .map_err(Error::FontResource)?;
+        }
         let image_ids = pending
             .iter()
             .filter_map(|(_, descriptor)| match descriptor {
@@ -1384,17 +1389,19 @@ fn font_requests(pending: &[(usize, NodeDescriptor)]) -> Vec<FontRequest> {
         for family in text
             .preferred_font
             .iter()
-            .chain(text.font_families.first())
-            .take(1)
+            .chain(text.font_families.iter())
+            .map(String::as_str)
+            .map(str::trim)
+            .filter(|family| !family.is_empty())
         {
             let style = match text.font_style.unwrap_or(FontStyle::Normal) {
                 FontStyle::Normal => 0,
                 FontStyle::Italic => 1,
                 FontStyle::Oblique => 2,
             };
-            if seen.insert((family.to_ascii_lowercase(), text.font_weight, style)) {
+            if seen.insert((family.to_lowercase(), text.font_weight, style)) {
                 requests.push(FontRequest {
-                    family: family.clone(),
+                    family: family.to_owned(),
                     weight: text.font_weight,
                     style: text.font_style,
                 });
@@ -2682,5 +2689,72 @@ mod tests {
             bounds.x + bounds.width <= 550.0 + 0.01 && bounds.y + bounds.height <= 850.0 + 0.01,
             "stroke must not cross the detected box: {bounds:?}"
         );
+    }
+
+    #[test]
+    fn font_requests_include_default_and_subsequent_fallback_families() {
+        let default_families = TypesettingConfig::default().font_families;
+        let descriptor = TextNodeDescriptor {
+            entity: EntityId::new(),
+            text: "你好".to_owned(),
+            language: None,
+            width: 100.0,
+            height: 60.0,
+            balloon_contour: None,
+            preferred_font: Some("PreferredFont".to_owned()),
+            font_families: default_families.clone(),
+            font_weight: None,
+            font_style: None,
+            font_size: None,
+            minimum_font_size: MINIMUM_FONT_SIZE,
+            auto_fit: true,
+            alignment: TextAlign::Center,
+            writing_mode: WritingMode::Horizontal,
+            foreground_color: [0, 0, 0, 255],
+            stroke: None,
+            line_height: 1.2,
+            letter_spacing: 0.0,
+            word_spacing: 0.0,
+            text_inset: [4.0; 4],
+            point_text: false,
+            is_fit_region: false,
+            page_width: 200.0,
+            page_height: 200.0,
+        };
+        let requests = font_requests(&[(0, NodeDescriptor::Text(Box::new(descriptor)))]);
+        let requested_families = requests
+            .iter()
+            .map(|request| request.family.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            requested_families,
+            vec!["PreferredFont", "CCWildWords", "Adobe 黑体 Std"]
+        );
+    }
+
+    #[tokio::test]
+    async fn empty_font_families_still_prepares_font_system_and_renders() {
+        let mut session = Session::memory().await.unwrap();
+        let mut ids = None;
+        let patch = session
+            .snapshot()
+            .patch(|edit| {
+                let page = edit.add_page(PageDraft::new("page", 200.0, 120.0), At::End)?;
+                let (_, layer) = add_text(edit, page, "Hello")?;
+                edit.set(layer, &Geometry::rectangle(10.0, 10.0, 160.0, 80.0))?;
+                ids = Some((page, layer));
+                Ok(())
+            })
+            .unwrap();
+        let snapshot = session.commit(patch).await.unwrap().snapshot;
+        let (page, layer) = ids.unwrap();
+
+        let renderer = Renderer::with_typesetting(TypesettingConfig {
+            font_families: Vec::new(),
+        });
+        assert!(!renderer.inner.fonts.is_system_initialized());
+        let frame = renderer.render(&snapshot, page).await.unwrap();
+        assert!(renderer.inner.fonts.is_system_initialized());
+        assert!(frame.layer(layer).is_some());
     }
 }
