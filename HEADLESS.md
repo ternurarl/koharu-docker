@@ -13,7 +13,10 @@ on the rebuilt engine without pulling in Tauri, CEF, GTK, or a window server.
   - gui (default): the desktop app (unchanged behavior).
   - headless: compiles the server path; skips tauri-build, the frontend embed,
     and the CEF entrypoint entirely.
-- CLI: koharu --headless [--host 0.0.0.0] [--port 4000] [--data DIR] [--cpu|--gpu].
+- CLI: koharu --headless [--host 127.0.0.1] [--port 4000] [--data DIR] [--cpu|--gpu].
+  --host defaults to loopback because the server has no authentication; the
+  container CMD passes --host 0.0.0.0 explicitly. --cpu and --gpu are
+  mutually exclusive and the parser rejects both together.
 
 ## Build (Docker)
 
@@ -78,6 +81,14 @@ Run a GPU-less host with --cpu explicitly:
       koharu-headless --host 0.0.0.0 --port 4000 --cpu
 
 Notes:
+- A panic in one request handler or pipeline task no longer ends the process:
+  the panicking task unwinds alone, the hook writes the panic and its location
+  to stderr, and the listener, open /events streams, and the other tasks keep
+  running. The desktop app still closes on a panic; `--headless` never opens
+  the closing dialog.
+- Log lines reach stderr as they are recorded, not when the span that owns
+  them closes: a download or an inference span can run for minutes, and a run
+  that is killed keeps the lines it already printed.
 - Intel iGPU hosts need the Mesa ANV Vulkan driver: the runtime image installs
   mesa-vulkan-drivers + libvulkan1. Pass --device /dev/dri (and give the
   container access to /dev/dri/renderD*) so stable-diffusion.cpp can open the
@@ -221,4 +232,7 @@ box.
   not expose it directly to a shared or public network.
 - Telemetry. Build the image without SENTRY_DSN. The DSN is a compile-time
   variable; without it the Sentry client is disabled. send_default_pii is off
-  either way.
+  either way, breadcrumbs are disabled (max_breadcrumbs 0), the request record
+  is dropped, and every URL in a report is replaced with `[url]`, because a
+  translation error names the provider endpoint it failed on. Pending
+  telemetry is flushed (bounded to one second) before the process exits.

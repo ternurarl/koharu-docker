@@ -140,6 +140,8 @@ VOLUME ["/home/koharu/.local/share/Koharu"]
 EXPOSE 4000
 
 ENTRYPOINT ["/usr/local/bin/koharu", "--headless"]
+# The binary binds 127.0.0.1 by default; the container has to pass 0.0.0.0 so
+# the published port reaches the server.
 # mesa-vulkan-drivers provides the Intel ANV Vulkan driver; the container
 # still needs --device /dev/dri (and /dev/dri/renderD* permissions) to see
 # the iGPU. Use --cpu instead of --gpu for a GPU-less host.
