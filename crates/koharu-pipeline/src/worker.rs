@@ -27,6 +27,7 @@ use tokio::{
 use crate::{
     Committer, ErrorKind, Pipeline, PipelineConfig, PipelineError, Report, Request, RunStatus,
     Stage, StageOutput, StopToken,
+    error::summarize,
     pipeline::TaskRelease,
     progress::{self, Progress},
 };
@@ -671,10 +672,10 @@ impl WorkerOutcome {
                 image_cache_items,
             }),
             Err(error) => {
-                // The chain below the summary names provider endpoints, the
-                // runtime package store, and local file paths. It stays in the
-                // log of the process that produced it; only the summary
-                // crosses the boundary, because the parent shows it to callers.
+                // The chain names provider endpoints, the runtime package store,
+                // and local file paths. The producing process logs it whole;
+                // `summary` rewrites the addresses and sends the rest, and the
+                // parent adds the stage prefix back when it rebuilds the error.
                 tracing::error!(
                     stage = error.stage.map(|stage| stage.to_string()),
                     kind = ?error.kind,
@@ -731,8 +732,8 @@ impl WorkerOutcome {
 impl WorkerFailure {
     /// Summarizes a failure that happened outside the pipeline run.
     ///
-    /// Same rule as [`WorkerOutcome::from_release`]: the chain is logged here
-    /// and only the outer message crosses the process boundary.
+    /// Same rule as [`WorkerOutcome::from_release`]: [`summarize`] sends the
+    /// chain with its addresses rewritten, and the parent adds the prefix.
     fn from_error(error: &anyhow::Error) -> Self {
         tracing::error!(
             error = %format!("{error:#}"),
@@ -741,7 +742,7 @@ impl WorkerFailure {
         Self {
             stage: None,
             kind: WorkerErrorKind::Processing,
-            message: error.to_string(),
+            message: summarize(error),
             released_models: Vec::new(),
             image_cache_items: 0,
         }
@@ -1018,14 +1019,18 @@ mod tests {
         assert_eq!(pipeline.inpainting().unwrap(), config.inpainting().unwrap());
     }
 
-    /// The failure chain names internal endpoints and paths, so it stays in the
-    /// child's log and only the outer summary crosses the boundary.
+    /// The failure chain names internal endpoints and paths, so those are
+    /// rewritten before it crosses the boundary; the stage prefix belongs to
+    /// the parent, which adds it exactly once.
     #[test]
-    fn a_failure_sent_to_the_parent_carries_only_the_outer_summary() {
+    fn a_failure_sent_to_the_parent_is_redacted_and_names_its_stage_once() {
         let error = anyhow!("failed to download https://internal.example/models.tar")
             .context("failed to load paddleocr-vl-1.6");
         let failure = WorkerFailure::from_error(&error);
-        assert_eq!(failure.message, "failed to load paddleocr-vl-1.6");
+        assert_eq!(
+            failure.message,
+            "failed to load paddleocr-vl-1.6: failed to download [url]"
+        );
         assert!(!failure.message.contains("https://"));
 
         let release = TaskRelease {
@@ -1044,7 +1049,7 @@ mod tests {
         };
         assert_eq!(
             failure.message,
-            "pipeline ocr failed: failed to load paddleocr-vl-1.6"
+            "failed to load paddleocr-vl-1.6: connection to [url] refused"
         );
         assert!(!failure.message.contains("https://"));
         assert!(!failure.message.contains("internal.example"));
@@ -1056,7 +1061,40 @@ mod tests {
         assert_eq!(error.stage, Some(Stage::Ocr));
         assert_eq!(release.released_models, vec![(Stage::Ocr, true)]);
         assert_eq!(release.image_cache_items, 3);
+        let message = error.to_string();
+        assert_eq!(
+            message,
+            "pipeline ocr failed: failed to load paddleocr-vl-1.6: connection to [url] refused"
+        );
+        assert_eq!(message.matches("pipeline ocr failed:").count(), 1);
         assert!(!format!("{error:#}").contains("internal.example"));
+    }
+
+    /// The reason a model reported is the diagnosis the caller acts on, so it
+    /// crosses the boundary with the chain that leads to it.
+    #[test]
+    fn a_provider_status_survives_the_boundary() {
+        let release = TaskRelease {
+            result: Err(PipelineError::new(
+                ErrorKind::Processing,
+                Some(Stage::Translation),
+                anyhow!("deepseek API request failed with HTTP 429: rate limited")
+                    .context("deepseek failed"),
+            )),
+            released_models: Vec::new(),
+            image_cache_items: 0,
+        };
+        let base = Revision::ZERO;
+        let error = WorkerOutcome::from_release(release)
+            .into_release(base, base)
+            .unwrap()
+            .result
+            .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "pipeline translation failed: deepseek failed: \
+             deepseek API request failed with HTTP 429: rate limited"
+        );
     }
 
     /// The report a caller reads carries the parent's revisions, not the

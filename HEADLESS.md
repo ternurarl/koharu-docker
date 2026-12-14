@@ -88,7 +88,14 @@ Notes:
   the closing dialog.
 - Log lines reach stderr as they are recorded, not when the span that owns
   them closes: a download or an inference span can run for minutes, and a run
-  that is killed keeps the lines it already printed.
+  that is killed keeps the lines it already printed. `pipeline-task` installs
+  the same kind of subscriber, so setting `RUST_LOG` also covers the task
+  subprocess; its standard output carries the frame protocol only.
+- A failed job's error names the stage once and then the reason the component
+  reported (an HTTP status, a timeout, a rate limit, or a store fault). The
+  request URLs and absolute store paths inside that text are rewritten as
+  `[url]` and `[path]`, because the summary reaches the API caller; the task's
+  own log keeps them.
 - Intel iGPU hosts need the Mesa ANV Vulkan driver: the runtime image installs
   mesa-vulkan-drivers + libvulkan1. Pass --device /dev/dri (and give the
   container access to /dev/dri/renderD*) so stable-diffusion.cpp can open the

@@ -3,7 +3,9 @@ use std::{
     sync::OnceLock,
 };
 
-use hf_hub::{HFClient, HFRepository, RepoType, repository::download::HFByteStream, split_id};
+use hf_hub::{
+    HFClient, HFError, HFRepository, RepoType, repository::download::HFByteStream, split_id,
+};
 
 use crate::{Store, download, network};
 
@@ -68,12 +70,27 @@ impl<'a> HuggingFaceFile<'a> {
         Store::file(path, move |stage| async move {
             let client = client()?;
             let (owner, name) = split_id(self.repository);
-            download::receive(self.filename, &stage, async {
-                match self.kind {
-                    RepositoryKind::Model => self.download(client.model(owner, name)).await,
-                    RepositoryKind::Dataset => self.download(client.dataset(owner, name)).await,
-                }
-            })
+            download::receive(
+                self.filename,
+                &stage,
+                move |start, total| {
+                    let client = client.clone();
+                    async move {
+                        // `total` is only known once the hub disclosed it, and a
+                        // range needs both ends; an undisclosed total restarts.
+                        let range = total.and_then(|total| (start < total).then_some(start..total));
+                        match self.kind {
+                            RepositoryKind::Model => {
+                                self.download(client.model(owner, name), range).await
+                            }
+                            RepositoryKind::Dataset => {
+                                self.download(client.dataset(owner, name), range).await
+                            }
+                        }
+                    }
+                },
+                retryable,
+            )
             .await
         })
         .await
@@ -82,14 +99,27 @@ impl<'a> HuggingFaceFile<'a> {
     async fn download(
         self,
         repository: HFRepository<impl RepoType>,
+        range: Option<std::ops::Range<u64>>,
     ) -> anyhow::Result<(Option<u64>, HFByteStream)> {
-        repository
-            .download_file_stream()
-            .filename(self.filename)
-            .revision(self.revision)
-            .send()
-            .await
-            .map_err(Into::into)
+        // The builder's `range` setter only exists for the ranged form, so a
+        // resumed attempt and a first attempt send through different types.
+        match range {
+            Some(range) => repository
+                .download_file_stream()
+                .filename(self.filename)
+                .revision(self.revision)
+                .range(range)
+                .send()
+                .await
+                .map_err(Into::into),
+            None => repository
+                .download_file_stream()
+                .filename(self.filename)
+                .revision(self.revision)
+                .send()
+                .await
+                .map_err(Into::into),
+        }
     }
 
     fn path(self) -> anyhow::Result<PathBuf> {
@@ -108,6 +138,27 @@ impl<'a> HuggingFaceFile<'a> {
             .join(revision)
             .join(filename))
     }
+}
+
+/// Decides whether another attempt can succeed.
+///
+/// A missing entry, a rejected token, or a forbidden repository fails the same
+/// way every time, so only a transport fault, a rate limit, a server error, and
+/// an interrupted transfer get another attempt. A stream that ended early
+/// reaches this function without a hub error in its chain, and a resumed
+/// attempt can finish it.
+fn retryable(error: &anyhow::Error) -> bool {
+    error
+        .chain()
+        .find_map(|cause| cause.downcast_ref::<HFError>())
+        .is_none_or(|error| match error {
+            HFError::Xet { .. } | HFError::Io(_) | HFError::RateLimited { .. } => true,
+            HFError::Request { source, .. } => {
+                source.is_timeout() || source.is_connect() || source.is_body() || source.is_decode()
+            }
+            HFError::Http { context } => context.status.is_server_error(),
+            _ => false,
+        })
 }
 
 fn validate_relative_path(field: &str, value: &str) -> anyhow::Result<PathBuf> {

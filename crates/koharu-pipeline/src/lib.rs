@@ -5,6 +5,7 @@ mod config;
 mod error;
 mod execution;
 mod images;
+mod logging;
 mod model_cell;
 mod pipeline;
 mod progress;
@@ -23,6 +24,7 @@ pub use config::{
     DetectionModel, InpaintingModel, OcrModel, PipelineConfig, ProcessorConfig, TranslationConfig,
 };
 pub use error::{ErrorKind, PipelineError};
+pub use logging::init_tracing;
 pub use pipeline::{Pipeline, TaskExecution, TaskRelease};
 pub use progress::{Progress, ProgressSink};
 pub use report::{Committer, Report, RunStatus, StageOutput};
