@@ -107,6 +107,13 @@ impl StageProcessor for Processor {
         if input.inpainting_mask.is_some() {
             return Ok(false);
         }
+        // A cleanup layer only records the pixels one run already inpainted. A
+        // region run asks for the pixels of *that* region, which the existing
+        // layer does not cover, so it must reach the model even when a cleanup
+        // layer is already committed.
+        if input.region.is_some() {
+            return Ok(false);
+        }
         let source = AssetRole::new("source")?;
         for entity in input.scene.children(input.page)? {
             if input
@@ -617,6 +624,7 @@ fn inpaint_tiled(
                 .to_rgb8()
         };
         composite_generated(&mut output, &component_labels, tile, &generated);
+        clear_composited(&mut pending_mask, &component_labels, tile);
     }
     Ok(DynamicImage::ImageRgb8(output))
 }
@@ -638,7 +646,10 @@ fn fill_uniform_regions(
             for x in left..right {
                 if pending_mask.get_pixel(x, y)[0] >= 127
                     && text_mask.get_pixel(x, y)[0] >= 127
-                    && point_in_polygon((x as f32 + 0.5, y as f32 + 0.5), &region.polygon)
+                    && crate::scope::point_in_polygon(
+                        (x as f32 + 0.5, y as f32 + 0.5),
+                        &region.polygon,
+                    )
                 {
                     targets.push((x, y));
                 }
@@ -819,7 +830,7 @@ fn uniform_region_color(
         for x in left..right {
             let point = (x as f32 + 0.5, y as f32 + 0.5);
             if mask.get_pixel(x, y)[0] >= 127
-                || !point_in_polygon(point, &region.polygon)
+                || !crate::scope::point_in_polygon(point, &region.polygon)
                 || polygon_edge_distance_squared(point, &region.polygon)
                     < FLAT_FILL_EDGE_MARGIN * FLAT_FILL_EDGE_MARGIN
             {
@@ -848,23 +859,6 @@ fn uniform_region_color(
         .sqrt();
     let threshold = if channel_spread > 1.0 { 7.0 } else { 10.0 };
     (deviations.iter().copied().fold(0.0, f64::max) < threshold).then_some(Rgb(medians))
-}
-
-fn point_in_polygon(point: (f32, f32), polygon: &[(f32, f32)]) -> bool {
-    let mut inside = false;
-    let mut previous = polygon[polygon.len() - 1];
-    for &current in polygon {
-        if (current.1 > point.1) != (previous.1 > point.1) {
-            let intersection_x = (previous.0 - current.0) * (point.1 - current.1)
-                / (previous.1 - current.1)
-                + current.0;
-            if point.0 < intersection_x {
-                inside = !inside;
-            }
-        }
-        previous = current;
-    }
-    inside
 }
 
 fn polygon_edge_distance_squared(point: (f32, f32), polygon: &[(f32, f32)]) -> f32 {
@@ -926,6 +920,31 @@ fn composite_generated(
                 .is_ok()
             {
                 output.put_pixel(x, y, *generated.get_pixel(x - left, y - top));
+            }
+        }
+    }
+}
+
+/// Clears the pixels a composited tile has finished.
+///
+/// A tile's crop adds context around its core, and neighbouring tiles' cores
+/// overlap that context. Leaving those pixels in the pending mask would hand
+/// them to the next tile as pixels to repaint, so the boundary would be
+/// generated twice and the two results would meet at a visible seam.
+fn clear_composited(
+    mask: &mut GrayImage,
+    labels: &ImageBuffer<Luma<u32>, Vec<u32>>,
+    tile: &InpaintTile,
+) {
+    let [core_left, core_top, core_right, core_bottom] = tile.core;
+    for y in core_top..core_bottom {
+        for x in core_left..core_right {
+            if tile
+                .components
+                .binary_search(&labels.get_pixel(x, y)[0])
+                .is_ok()
+            {
+                mask.put_pixel(x, y, Luma([0]));
             }
         }
     }
@@ -1057,10 +1076,73 @@ mod tests {
             }),
             koharu_translator::ProviderSecrets::default(),
         );
+        let regional = StageInput::new(
+            automatic.scene.clone(),
+            page,
+            None,
+            Some(crate::Bounds {
+                x: 0.0,
+                y: 0.0,
+                width: 4.0,
+                height: 4.0,
+            }),
+            Arc::new(crate::ImageCache::default()),
+            None,
+            koharu_translator::ProviderSecrets::default(),
+        );
         let processor = Processor::new(InpaintingModel::LaMa {}, koharu_ml::Device::cpu()).unwrap();
 
         assert!(processor.skip(&automatic).unwrap());
         assert!(!processor.skip(&manual).unwrap());
+        assert!(
+            !processor.skip(&regional).unwrap(),
+            "a region run must reach the model even when a cleanup layer exists"
+        );
+    }
+
+    /// A mask component wider than a tile is split into cores that overlap the
+    /// neighbouring tiles' context. Each pixel must be handed to the model once:
+    /// a pixel left in the pending mask after its tile is composited is painted
+    /// a second time from a different crop, which shows up as seam.
+    #[test]
+    fn every_masked_pixel_is_inferred_once_across_tiles() {
+        let image = RgbImage::from_pixel(1000, 300, Rgb([20, 40, 60]));
+        let mut mask = GrayImage::new(1000, 300);
+        for y in 100..120 {
+            for x in 50..850 {
+                mask.put_pixel(x, y, Luma([u8::MAX]));
+            }
+        }
+        let mut calls = Vec::new();
+
+        inpaint_tiled(
+            &DynamicImage::ImageRgb8(image),
+            &mask,
+            &mask,
+            &[],
+            |tile, tile_mask| {
+                calls.push((
+                    tile_mask.width(),
+                    tile_mask.pixels().filter(|pixel| pixel[0] >= 127).count(),
+                ));
+                Ok(DynamicImage::ImageRgb8(RgbImage::from_pixel(
+                    tile.width(),
+                    tile.height(),
+                    Rgb([1, 2, 3]),
+                )))
+            },
+        )
+        .unwrap();
+
+        // Cores are 512 wide starting at 50 and 562; each crop adds 128 of
+        // context on every side.
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0], (690, (690 - 50) * 20));
+        assert_eq!(
+            calls[1],
+            (544, (850 - 562) * 20),
+            "the second tile is not asked to repaint the first tile's core"
+        );
     }
 
     fn rectangle_region([left, top, right, bottom]: [u32; 4]) -> FlatFillRegion {

@@ -1,6 +1,6 @@
 use std::{
     cmp::Ordering,
-    collections::{BTreeMap, VecDeque},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     io::Cursor,
     sync::{Arc, Mutex},
 };
@@ -24,7 +24,7 @@ use koharu_ml::koharu_layout_rfdetr_seg_2xl::{
 use koharu_scene::{
     AssetInput, AssetMetadata, AssetRole, At, BubbleRegion, DetectionAnalysis, DetectionLabel,
     EntityId, EntityOrigin, FitsTo, FlowsIn, Generation, Geometry, Inside, Origin, PanelRegion,
-    Point, RecognizedFrom, Region, RegionKind, RegionSpec, RemovePolicy, TextLayout,
+    Point, Presents, RecognizedFrom, Region, RegionKind, RegionSpec, RemovePolicy, TextLayout,
     TextLayoutKind, TextRegion, TextRole, Typography, WritingMode,
 };
 use rayon::prelude::*;
@@ -111,6 +111,12 @@ impl StageProcessor for Processor {
     }
 
     fn skip(&self, input: &StageInput) -> Result<bool> {
+        // A region run replaces the detection of that region on purpose. Whether
+        // a text region exists there says nothing about the region's current
+        // content, and skipping would leave the requested area undetected.
+        if input.region.is_some() {
+            return Ok(false);
+        }
         for entity in input.scene.descendants(input.page)? {
             let id = entity.id();
             if input.contains_entity(id)?
@@ -236,33 +242,105 @@ async fn build_patch(
     let page = input.page;
     let mut edit = input.scene.edit_as(generation.clone());
     edit.observe_subtree(page)?;
-    remove_previous_regions(input, &mut edit, generation)
+    let detached = remove_previous_regions(input, &mut edit, generation)
         .context("failed to replace the previous detection regions")?;
-    write_page(input, &mut edit, page, image, output, generation)
+    write_page(input, &mut edit, page, image, output, generation, &detached)
         .await
         .context("failed to write detection output")?;
     finish(edit)
+}
+
+/// The dialogue relations a region run would otherwise delete.
+///
+/// A bubble region that overlaps the scope is re-detected from scratch, so its
+/// old entity, and every relation incident to it, is removed. Text outside the
+/// scope that pointed into that bubble survives the run but would lose its
+/// bubble, so it is recorded here and reattached to the bubble the new detection
+/// produces.
+#[derive(Default)]
+struct DetachedDialogue {
+    layers: Vec<DetachedLayer>,
+    regions: Vec<DetachedRegion>,
+}
+
+struct DetachedLayer {
+    layer: EntityId,
+    /// The text region the layer's content was recognized from, used as the
+    /// layer's placement if the new detection produced no bubble for it. A layer
+    /// with an authored frame is placed by that frame and needs no fallback.
+    region: Option<EntityId>,
+    geometry: Geometry,
+}
+
+struct DetachedRegion {
+    region: EntityId,
+    geometry: Geometry,
 }
 
 fn remove_previous_regions(
     input: &StageInput,
     edit: &mut koharu_scene::Edit,
     generation: &Generation,
-) -> Result<()> {
-    let mut remove = Vec::new();
+) -> Result<DetachedDialogue> {
+    let mut remove = BTreeSet::new();
     for entity in input.scene.descendants(input.page)? {
         let id = entity.id();
         if !input.contains_entity(id)? {
             continue;
         }
-        let owned_region = entity
-            .component::<EntityOrigin>()?
-            .is_some_and(|origin| {
-                matches!(origin.origin, Origin::Generated(ref owner) if owner.producer == generation.producer)
-            })
-            && entity.component::<Region>()?.is_some();
-        if owned_region {
-            remove.push(id);
+        if generated_by(input, id, generation)? && entity.component::<Region>()?.is_some() {
+            remove.insert(id);
+        }
+    }
+    // A removed text region leaves its content without a detection source and
+    // its presentation layer without a region to fit, which would duplicate the
+    // text the new detection writes. Both are removed when this producer owns
+    // them. A layer the user owns, or one that presents text the user owns,
+    // keeps its content alive.
+    let mut layers = BTreeSet::new();
+    let mut contents = BTreeSet::new();
+    for region in &remove {
+        if input
+            .scene
+            .component::<Region>(*region)?
+            .is_none_or(|value| value.kind != TextRegion::kind())
+        {
+            continue;
+        }
+        for recognized in input.scene.relations_to_as::<RecognizedFrom>(*region) {
+            let content = recognized.value().source;
+            contents.insert(content);
+            for presentation in input.scene.relations_to_as::<Presents>(content) {
+                let layer = presentation.value().source;
+                if generated_by(input, layer, generation)? {
+                    layers.insert(layer);
+                }
+            }
+        }
+    }
+    let mut orphans = Vec::new();
+    for content in contents {
+        if !generated_by(input, content, generation)? {
+            continue;
+        }
+        if input
+            .scene
+            .relations_to_as::<Presents>(content)
+            .all(|relation| layers.contains(&relation.value().source))
+        {
+            orphans.push(content);
+        }
+    }
+    let detached = detach_dialogue(input, &remove, &layers)?;
+
+    for layer in layers {
+        if input.scene.entity(layer).is_ok() {
+            edit.remove_entity(layer, RemovePolicy::Cascade)?;
+        }
+    }
+    for content in orphans {
+        if input.scene.entity(content).is_ok() {
+            edit.remove_entity(content, RemovePolicy::Cascade)?;
         }
     }
     for entity in remove {
@@ -270,7 +348,84 @@ fn remove_previous_regions(
             edit.remove_entity(entity, RemovePolicy::Cascade)?;
         }
     }
-    Ok(())
+    Ok(detached)
+}
+
+fn generated_by(input: &StageInput, entity: EntityId, generation: &Generation) -> Result<bool> {
+    Ok(input
+        .scene
+        .component::<EntityOrigin>(entity)?
+        .is_some_and(|origin| {
+            matches!(origin.origin, Origin::Generated(ref owner) if owner.producer == generation.producer)
+        }))
+}
+
+/// Records the dialogue relations that pointed into the bubble regions this run
+/// removes.
+///
+/// Everything in the removal set is replaced by the new detection. A text
+/// region or text layer outside that set keeps its own entity, so the relation
+/// it had into a removed bubble is recorded to be reattached to the bubble the
+/// new detection produces. Text whose own region this run replaced is being
+/// removed with it, so it is not recorded.
+fn detach_dialogue(
+    input: &StageInput,
+    removed: &BTreeSet<EntityId>,
+    removed_layers: &BTreeSet<EntityId>,
+) -> Result<DetachedDialogue> {
+    let mut detached = DetachedDialogue::default();
+    for entity in input.scene.descendants(input.page)? {
+        let id = entity.id();
+        if removed.contains(&id) {
+            continue;
+        }
+        let inside_removed = entity
+            .component::<Region>()?
+            .is_some_and(|value| value.kind == TextRegion::kind())
+            && input
+                .scene
+                .relations_from_as::<Inside>(id)
+                .any(|relation| removed.contains(&relation.value().target));
+        if inside_removed && let Some(geometry) = crate::scope::resolved_geometry(&input.scene, id)?
+        {
+            detached.regions.push(DetachedRegion {
+                region: id,
+                geometry,
+            });
+        }
+        if removed_layers.contains(&id) {
+            continue;
+        }
+        let flows_into_removed = input
+            .scene
+            .relations_from_as::<FlowsIn>(id)
+            .any(|relation| removed.contains(&relation.value().target));
+        if flows_into_removed
+            && let Some(geometry) = crate::scope::resolved_geometry(&input.scene, id)?
+        {
+            let region = if input.scene.component::<Geometry>(id)?.is_none() {
+                source_region(input, id)?.filter(|region| !removed.contains(region))
+            } else {
+                None
+            };
+            detached.layers.push(DetachedLayer {
+                layer: id,
+                region,
+                geometry,
+            });
+        }
+    }
+    Ok(detached)
+}
+
+fn source_region(input: &StageInput, layer: EntityId) -> Result<Option<EntityId>> {
+    let Some(presents) = input.scene.relation_from::<Presents>(layer)? else {
+        return Ok(None);
+    };
+    Ok(input
+        .scene
+        .relation_from::<RecognizedFrom>(presents.value().target)?
+        .map(|relation| relation.value().target))
 }
 
 async fn write_page(
@@ -280,6 +435,7 @@ async fn write_page(
     image: &DynamicImage,
     output: KoharuLayoutDetections,
     generation: &Generation,
+    detached: &DetachedDialogue,
 ) -> Result<()> {
     let KoharuLayoutDetections {
         mut detections,
@@ -300,6 +456,8 @@ async fn write_page(
         .context("failed to write detected regions")?;
     link_dialogue_regions(edit, &regions, generation)
         .context("failed to associate detected text with dialogue regions")?;
+    restore_dialogue_regions(edit, &regions.bubbles, detached)
+        .context("failed to keep the dialogue relations outside the scope")?;
     write_masks(input, edit, page, &image, &detections, size)
         .await
         .context("failed to write detection masks")
@@ -484,6 +642,86 @@ fn containing_bubble<'regions, 'detections>(
                 >= DIALOGUE_MASK_CONTAINMENT_THRESHOLD
         })
         .min_by_key(|bubble| bubble.area)
+}
+
+fn restore_dialogue_regions(
+    edit: &mut koharu_scene::Edit,
+    bubbles: &[DetectedRegion<'_>],
+    detached: &DetachedDialogue,
+) -> Result<()> {
+    for detached in &detached.regions {
+        if let Some(bubble) = covering_bubble(bubbles, &detached.geometry) {
+            edit.relate::<Inside>(detached.region, bubble)?;
+        }
+    }
+    for detached in &detached.layers {
+        if let Some(bubble) = covering_bubble(bubbles, &detached.geometry) {
+            edit.relate::<FlowsIn>(detached.layer, bubble)?;
+        } else if let Some(region) = detached.region {
+            // The re-detection produced no bubble around this text. Fitting the
+            // text region keeps the layer placed instead of leaving it without
+            // any automatic placement, which would drop it from the render.
+            edit.relate::<FitsTo>(detached.layer, region)?;
+        }
+    }
+    Ok(())
+}
+
+fn covering_bubble(bubbles: &[DetectedRegion<'_>], geometry: &Geometry) -> Option<EntityId> {
+    let value = geometry_mask(&geometry.points)?;
+    let bounds = [
+        value.x as f32,
+        value.y as f32,
+        (value.x + value.width) as f32,
+        (value.y + value.height) as f32,
+    ];
+    bubbles
+        .iter()
+        .filter(|bubble| {
+            mask_containment(bubble.mask, &value, bounds) >= DIALOGUE_MASK_CONTAINMENT_THRESHOLD
+        })
+        .min_by_key(|bubble| bubble.area)
+        .map(|bubble| bubble.entity)
+}
+
+/// Rasterizes a region's polygon so the bubble's own mask can judge the
+/// containment the same way it judges a detected text block.
+fn geometry_mask(points: &[Point]) -> Option<KoharuLayoutMask> {
+    let first = points.first()?;
+    let (mut min_x, mut min_y, mut max_x, mut max_y) = (first.x, first.y, first.x, first.y);
+    for point in &points[1..] {
+        min_x = min_x.min(point.x);
+        min_y = min_y.min(point.y);
+        max_x = max_x.max(point.x);
+        max_y = max_y.max(point.y);
+    }
+    let left = min_x.floor().max(0.0) as u32;
+    let top = min_y.floor().max(0.0) as u32;
+    let right = max_x.ceil().max(0.0) as u32;
+    let bottom = max_y.ceil().max(0.0) as u32;
+    if right <= left || bottom <= top {
+        return None;
+    }
+    let polygon = points
+        .iter()
+        .map(|point| (point.x as f32, point.y as f32))
+        .collect::<Vec<_>>();
+    let mut pixels = vec![0; (right - left) as usize * (bottom - top) as usize];
+    for y in top..bottom {
+        for x in left..right {
+            if crate::scope::point_in_polygon((x as f32 + 0.5, y as f32 + 0.5), &polygon) {
+                pixels[(y - top) as usize * (right - left) as usize + (x - left) as usize] =
+                    u8::MAX;
+            }
+        }
+    }
+    Some(KoharuLayoutMask {
+        x: left,
+        y: top,
+        width: right - left,
+        height: bottom - top,
+        pixels,
+    })
 }
 
 fn write_text_role(
@@ -1463,6 +1701,14 @@ fn rotated_rectangle_geometry(
     }
     let local_center_x = (min_x + max_x) * 0.5;
     let local_center_y = (min_y + max_y) * 0.5;
+    // `local_center` is measured on the text's own axes, so the offset back to
+    // the page has to be turned forward by the same angle the pixels were turned
+    // back by. Adding it unrotated moves the box off the glyphs whenever the
+    // detected box's center is not the oriented box's center.
+    let offset_x = local_center_x * cos - local_center_y * sin;
+    let offset_y = local_center_x * sin + local_center_y * cos;
+    let center_x = center_x + offset_x;
+    let center_y = center_y + offset_y;
     Geometry {
         origin: Origin::User,
         points: [
@@ -1472,8 +1718,8 @@ fn rotated_rectangle_geometry(
             (-width * 0.5, height * 0.5),
         ]
         .map(|(x, y)| Point {
-            x: (center_x + local_center_x) + x * cos - y * sin,
-            y: (center_y + local_center_y) + x * sin + y * cos,
+            x: center_x + x * cos - y * sin,
+            y: center_y + x * sin + y * cos,
         })
         .into(),
     }
@@ -1794,8 +2040,8 @@ mod tests {
         KoharuLayoutDetection, KoharuLayoutMask, glyph_mask,
     };
     use koharu_scene::{
-        At, BubbleRegion, FitsTo, FlowsIn, Geometry, Inside, Origin, PageDraft, Session,
-        TextLayout, TextLayoutKind, TextRegion, Typography, WritingMode,
+        At, BubbleRegion, FitsTo, FlowsIn, Geometry, Inside, Origin, PageDraft, RecognizedFrom,
+        Session, TextLayout, TextLayoutKind, TextRegion, Typography, WritingMode,
     };
 
     use super::{
@@ -1803,7 +2049,8 @@ mod tests {
         ImageSize, KoharuLayoutRFDetrSeg2XLConfig, MaskPixel, PageRegions, Processor, RegionOutput,
         StageInput, StageProcessor, color_palette, generation, infer_typography,
         link_dialogue_regions, mask_containment, mask_dilation_radius, mask_geometry,
-        normalize_text_color, rotated_rectangle_geometry, stamp_mask, text_mask, write_region,
+        normalize_text_color, remove_previous_regions, restore_dialogue_regions,
+        rotated_rectangle_geometry, stamp_mask, text_mask, write_region,
     };
 
     #[test]
@@ -1860,6 +2107,209 @@ mod tests {
         );
 
         assert!(processor.skip(&input).unwrap());
+
+        // Rerunning one region replaces the detection there, so the existing
+        // text region is the reason to run rather than the reason to skip.
+        let region = StageInput::new(
+            input.scene.clone(),
+            page,
+            None,
+            Some(crate::Bounds {
+                x: 0.0,
+                y: 0.0,
+                width: 50.0,
+                height: 50.0,
+            }),
+            std::sync::Arc::new(crate::ImageCache::default()),
+            None,
+            koharu_translator::ProviderSecrets::default(),
+        );
+        assert!(!processor.skip(&region).unwrap());
+    }
+
+    /// A page with one bubble spanning the scope, one detected text block
+    /// inside the scope and one outside it. Both blocks flow in the bubble and
+    /// both contents were recognized from their own text region.
+    async fn regional_rerun_fixture() -> (
+        Session,
+        koharu_scene::Snapshot,
+        koharu_scene::EntityId,
+        RerunIds,
+    ) {
+        let generation = generation(super::PRODUCER, super::MODEL_ID).unwrap();
+        let mut session = Session::memory().await.unwrap();
+        let mut page = None;
+        let patch = session
+            .snapshot()
+            .patch(|edit| {
+                page = Some(edit.add_page(PageDraft::new("page", 200.0, 200.0), At::End)?);
+                Ok(())
+            })
+            .unwrap();
+        let snapshot = session.commit(patch).await.unwrap().snapshot;
+        let page = page.unwrap();
+
+        let mut edit = snapshot.edit_as(generation.clone());
+        let bubble = edit
+            .add_analysis_region::<BubbleRegion>(
+                page,
+                At::End,
+                &Geometry::rectangle(10.0, 10.0, 180.0, 180.0),
+                None,
+            )
+            .unwrap();
+        let inside_region = edit
+            .add_analysis_region::<TextRegion>(
+                page,
+                At::End,
+                &Geometry::rectangle(20.0, 20.0, 30.0, 30.0),
+                None,
+            )
+            .unwrap();
+        let outside_region = edit
+            .add_analysis_region::<TextRegion>(
+                page,
+                At::End,
+                &Geometry::rectangle(120.0, 120.0, 30.0, 30.0),
+                None,
+            )
+            .unwrap();
+        edit.relate::<Inside>(inside_region, bubble).unwrap();
+        edit.relate::<Inside>(outside_region, bubble).unwrap();
+        let text = |edit: &mut koharu_scene::Edit, region| {
+            let content = edit.add_text_content(page, At::End).unwrap();
+            let layer = edit
+                .add_text_layer(
+                    page,
+                    At::End,
+                    content,
+                    &TextLayout {
+                        origin: Origin::Generated(generation.clone()),
+                        kind: TextLayoutKind::Paragraph,
+                        angle_degrees: None,
+                    },
+                )
+                .unwrap();
+            edit.relate::<RecognizedFrom>(content, region).unwrap();
+            edit.relate::<FlowsIn>(layer, bubble).unwrap();
+            (content, layer)
+        };
+        let (inside_content, inside_layer) = text(&mut edit, inside_region);
+        let (outside_content, outside_layer) = text(&mut edit, outside_region);
+        let ids = RerunIds {
+            bubble,
+            inside_region,
+            inside_content,
+            inside_layer,
+            outside_region,
+            outside_content,
+            outside_layer,
+        };
+        let snapshot = session
+            .commit(edit.finish().unwrap())
+            .await
+            .unwrap()
+            .snapshot;
+        (session, snapshot, page, ids)
+    }
+
+    struct RerunIds {
+        bubble: koharu_scene::EntityId,
+        inside_region: koharu_scene::EntityId,
+        inside_content: koharu_scene::EntityId,
+        inside_layer: koharu_scene::EntityId,
+        outside_region: koharu_scene::EntityId,
+        outside_content: koharu_scene::EntityId,
+        outside_layer: koharu_scene::EntityId,
+    }
+
+    /// Re-detecting a region replaces the bubble that overlaps it. Text blocks
+    /// outside the region keep their bubble association on the newly detected
+    /// bubble, and the text the removed regions detected is gone rather than
+    /// left behind as an orphan.
+    #[tokio::test]
+    async fn regional_rerun_keeps_outside_dialogue_and_removes_orphaned_text() {
+        let (mut session, snapshot, page, ids) = regional_rerun_fixture().await;
+        let generation = generation(super::PRODUCER, super::MODEL_ID).unwrap();
+        let input = StageInput::new(
+            snapshot.clone(),
+            page,
+            None,
+            Some(crate::Bounds {
+                x: 0.0,
+                y: 0.0,
+                width: 80.0,
+                height: 80.0,
+            }),
+            std::sync::Arc::new(crate::ImageCache::default()),
+            None,
+            koharu_translator::ProviderSecrets::default(),
+        );
+        let mut edit = snapshot.edit_as(generation.clone());
+        edit.observe_subtree(page).unwrap();
+        let detached = remove_previous_regions(&input, &mut edit, &generation).unwrap();
+
+        // The new detection re-finds the same bubble over the whole page.
+        let new_bubble = edit
+            .add_analysis_region::<BubbleRegion>(
+                page,
+                At::End,
+                &Geometry::rectangle(10.0, 10.0, 180.0, 180.0),
+                None,
+            )
+            .unwrap();
+        let bubble_mask = KoharuLayoutMask {
+            x: 0,
+            y: 0,
+            width: 200,
+            height: 200,
+            pixels: vec![u8::MAX; 200 * 200],
+        };
+        let regions = PageRegions {
+            bubbles: vec![DetectedRegion {
+                entity: new_bubble,
+                mask: &bubble_mask,
+                area: 200 * 200,
+            }],
+            texts: Vec::new(),
+        };
+        link_dialogue_regions(&mut edit, &regions, &generation).unwrap();
+        restore_dialogue_regions(&mut edit, &regions.bubbles, &detached).unwrap();
+        let snapshot = session
+            .commit(edit.finish().unwrap())
+            .await
+            .unwrap()
+            .snapshot;
+
+        assert!(
+            snapshot.entity(ids.inside_region).is_err(),
+            "the replaced text region is removed"
+        );
+        assert!(
+            snapshot.entity(ids.inside_content).is_err(),
+            "the replaced region's content is not left orphaned"
+        );
+        assert!(
+            snapshot.entity(ids.inside_layer).is_err(),
+            "the replaced region's layer is not left orphaned"
+        );
+        assert!(snapshot.entity(ids.outside_content).is_ok());
+        assert_eq!(
+            snapshot
+                .relation_from::<FlowsIn>(ids.outside_layer)
+                .unwrap()
+                .unwrap()
+                .value()
+                .target,
+            new_bubble,
+            "text outside the region keeps a bubble association"
+        );
+        let inside = snapshot
+            .relations_from_as::<Inside>(ids.outside_region)
+            .next()
+            .expect("the text region outside the region keeps a bubble association");
+        assert_eq!(inside.value().target, new_bubble);
+        assert!(snapshot.entity(ids.bubble).is_err());
     }
     #[tokio::test]
     async fn joined_text_uses_balloon_flow_semantics() {
@@ -2383,6 +2833,72 @@ mod tests {
         assert!(
             (angle - 30.0).abs() <= 1.0,
             "the box keeps the bar's tilt: {angle}"
+        );
+    }
+
+    /// A solid bar tilted by 30 degrees whose glyphs sit off the bounding box's
+    /// center. The oriented box's local center is measured on the bar's own
+    /// axes, so placing it has to turn that offset forward; adding it unrotated
+    /// moves the box away from the glyphs.
+    #[test]
+    fn tilted_text_box_restores_its_local_center_offset() {
+        const PAGE: u32 = 400;
+        let (length, thickness) = (200.0_f64, 30.0_f64);
+        let angle_degrees = 30.0_f64;
+        let (center_x, center_y) = (200.0_f64, 200.0_f64);
+        let (sin, cos) = angle_degrees.to_radians().sin_cos();
+        // Local extent: centered along the bar, but only on one side of the
+        // bounding box center across it.
+        let (local_left, local_right) = (-length * 0.5, length * 0.5);
+        let (local_top, local_bottom) = (0.0, thickness);
+        let mut pixels = vec![0; (PAGE * PAGE) as usize];
+        let (mut left, mut top, mut right, mut bottom) = (
+            f64::INFINITY,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            f64::NEG_INFINITY,
+        );
+        for y in 0..PAGE {
+            for x in 0..PAGE {
+                let (dx, dy) = (f64::from(x) + 0.5 - center_x, f64::from(y) + 0.5 - center_y);
+                let local_x = dx * cos + dy * sin;
+                let local_y = -dx * sin + dy * cos;
+                if (local_left..=local_right).contains(&local_x)
+                    && (local_top..=local_bottom).contains(&local_y)
+                {
+                    pixels[(y * PAGE + x) as usize] = u8::MAX;
+                    left = left.min(f64::from(x));
+                    top = top.min(f64::from(y));
+                    right = right.max(f64::from(x) + 1.0);
+                    bottom = bottom.max(f64::from(y) + 1.0);
+                }
+            }
+        }
+        let mask = KoharuLayoutMask {
+            x: 0,
+            y: 0,
+            width: PAGE,
+            height: PAGE,
+            pixels,
+        };
+        let bbox = [left as f32, top as f32, right as f32, bottom as f32];
+
+        let geometry = rotated_rectangle_geometry(&mask, bbox, 30.0);
+        let points = &geometry.points;
+        assert_eq!(points.len(), 4);
+        let center = (
+            points.iter().map(|point| point.x).sum::<f64>() / 4.0,
+            points.iter().map(|point| point.y).sum::<f64>() / 4.0,
+        );
+        // The bar's own center is its local center turned forward onto the page.
+        let local_center = (0.0, (local_top + local_bottom) * 0.5);
+        let expected = (
+            center_x + local_center.0 * cos - local_center.1 * sin,
+            center_y + local_center.0 * sin + local_center.1 * cos,
+        );
+        assert!(
+            (center.0 - expected.0).abs() <= 1.0 && (center.1 - expected.1).abs() <= 1.0,
+            "the oriented box keeps the glyphs' local offset: {center:?} vs {expected:?}"
         );
     }
 
