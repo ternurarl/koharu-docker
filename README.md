@@ -14,7 +14,7 @@
 - **恢复 headless 模式与 /api/v1 REST 服务**：新增 `crates/koharu-rpc`（基于 axum 的 HTTP 服务，暴露 `/api/v1` REST 端点与 `/events` SSE，在重建引擎上复用旧版 REST 风格）。
 - **三种运行模式**：纯 CPU（`--cpu`，仅 Torch，跳过 llama/diffusion）、iGPU（`--gpu`，Torch + diffusion，远程翻译）、全量（额外初始化 llama.cpp 本地翻译）。
 - **Cargo features**：`gui`（默认）与 `headless`（后者跳过 tauri-build、CEF 入口与前端嵌入）。
-- **CLI**：`koharu --headless [--host 0.0.0.0] [--port 4000] [--data DIR] [--cpu|--gpu]`。
+- **CLI**：`koharu --headless [--host 127.0.0.1] [--port 4000] [--data DIR] [--cpu|--gpu]`；`--host` 默认只绑定回环地址，容器镜像的 `CMD` 显式传 `--host 0.0.0.0`，且 `--cpu` 与 `--gpu` 互斥。
 - **Dockerfile**：多阶段 Ubuntu 24.04 构建，默认 `CMD ["--host","0.0.0.0","--port","4000","--gpu"]`；运行镜像包含 `mesa-vulkan-drivers` 与 `libvulkan1`，用于 Vulkan 驱动的 iGPU 修复。
 
 完整的 headless 文档（API 参考、pipeline 请求结构、SSE 协议与部署说明）见 [HEADLESS.md](HEADLESS.md)。

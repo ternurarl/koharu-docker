@@ -1,3 +1,5 @@
+use std::io::Write;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use console::{Style, Term, measure_text_width, style};
@@ -11,18 +13,14 @@ use tracing_subscriber::registry::LookupSpan;
 // Tree
 // ---------------------------------------------------------------------------
 
-enum Node {
-    Span {
-        name: &'static str,
-        fields: String,
-        duration: Duration,
-        offset: Duration, // offset from parent start
-        children: Vec<Node>,
-    },
-    Event {
-        level: Level,
-        message: String,
-    },
+/// A finished span. It is held by its parent until the parent closes, at which
+/// point the whole tree is printed with each span's wall-clock duration.
+struct Node {
+    name: &'static str,
+    fields: String,
+    duration: Duration,
+    offset: Duration, // offset from parent start
+    children: Vec<Node>,
 }
 
 struct SpanState {
@@ -123,7 +121,7 @@ fn make_bar(offset_ratio: f64, width_ratio: f64, bar_w: usize, ds: &Style) -> St
     )
 }
 
-fn tw() -> usize {
+fn term_width() -> usize {
     let w = Term::stdout().size().1 as usize;
     if w > 20 { w } else { 120 }
 }
@@ -197,16 +195,10 @@ fn gutter_vis(depth: usize) -> usize {
 const DUR_W: usize = 8;
 const PCT_W: usize = 5;
 
-fn print_span(
-    name: &str,
-    fields: &str,
-    duration: Duration,
-    offset: Duration,
-    root_dur: Duration,
-    depth: usize,
-    children: &[Node],
-) {
-    let w = tw();
+fn print_span(out: &mut dyn Write, width: usize, node: &Node, root_dur: Duration, depth: usize) {
+    let name = node.name;
+    let fields = node.fields.as_str();
+    let duration = node.duration;
     let ds = dur_style(duration);
     let ratio = if root_dur.as_nanos() > 0 {
         duration.as_nanos() as f64 / root_dur.as_nanos() as f64
@@ -218,11 +210,13 @@ fn print_span(
     let gw = gutter_vis(depth);
 
     // Bar column starts at a fixed position: 40% of terminal
-    let bar_start = w * 2 / 5;
+    let bar_start = width * 2 / 5;
     // Name area = bar_start - gutter
     let name_area = bar_start.saturating_sub(gw + 1);
     // Bar area = rest - dur - pct - spaces
-    let bar_w = w.saturating_sub(bar_start + 1 + DUR_W + 1 + PCT_W).max(6);
+    let bar_w = width
+        .saturating_sub(bar_start + 1 + DUR_W + 1 + PCT_W)
+        .max(6);
 
     // Build plain label, strictly limited to name_area visible chars
     let name_trunc = truncate(name, name_area);
@@ -253,7 +247,7 @@ fn print_span(
 
     // Offset ratio within root
     let offset_ratio = if root_dur.as_nanos() > 0 {
-        offset.as_nanos() as f64 / root_dur.as_nanos() as f64
+        node.offset.as_nanos() as f64 / root_dur.as_nanos() as f64
     } else {
         0.0
     };
@@ -263,12 +257,12 @@ fn print_span(
     let dur_s = ds.apply_to(format!("{:>w$}", fmt_dur(duration), w = DUR_W));
     let pct_s = style(format!("{:>4.0}%", ratio * 100.0)).dim();
 
-    eprintln!("{g}{styled_label}{fill}{bar} {dur_s} {pct_s}");
+    let _ = writeln!(out, "{g}{styled_label}{fill}{bar} {dur_s} {pct_s}");
 
-    print_tree(children, root_dur, depth + 1);
+    print_tree(out, width, &node.children, root_dur, depth + 1);
 }
 
-fn print_event(level: &Level, message: &str, depth: usize) {
+fn print_event(out: &mut dyn Write, level: &Level, message: &str, depth: usize) {
     let g = gutter_cont(depth);
     let icon = match *level {
         Level::ERROR => style("✗").red().bold(),
@@ -276,69 +270,69 @@ fn print_event(level: &Level, message: &str, depth: usize) {
         Level::INFO => style("ℹ").cyan(),
         _ => style("·").dim(),
     };
-    eprintln!("{g}{icon} {}", style(message).dim());
+    let _ = writeln!(out, "{g}{icon} {}", style(message).dim());
 }
 
-fn print_tree(nodes: &[Node], root_dur: Duration, depth: usize) {
+fn print_tree(out: &mut dyn Write, width: usize, nodes: &[Node], root_dur: Duration, depth: usize) {
     for node in nodes {
-        match node {
-            Node::Span {
-                name,
-                fields,
-                duration,
-                offset,
-                children,
-            } => {
-                print_span(name, fields, *duration, *offset, root_dur, depth, children);
-            }
-            Node::Event { level, message } => {
-                print_event(level, message, depth);
-            }
-        }
+        print_span(out, width, node, root_dur, depth);
     }
 }
 
-fn print_root(node: &Node) {
-    match node {
-        Node::Span {
-            name,
-            fields,
-            duration,
-            children,
-            ..
-        } => {
-            eprintln!();
-            print_span(
-                name,
-                fields,
-                *duration,
-                Duration::ZERO,
-                *duration,
-                0,
-                children,
-            );
-        }
-        Node::Event { level, message } => {
-            print_event(level, message, 0);
-        }
-    }
+fn print_root(out: &mut dyn Write, width: usize, node: &Node) {
+    let _ = writeln!(out);
+    print_span(out, width, node, node.duration, 0);
 }
 
 // ---------------------------------------------------------------------------
 // Layer
 // ---------------------------------------------------------------------------
 
-pub struct TimingLayer;
+/// Prints a span tree with each span's wall-clock duration, and every event the
+/// moment it is recorded.
+///
+/// An event is not held in its span: a download or an inference span can run
+/// for minutes, so buffering its log lines until the root span closes would
+/// lose everything the process printed when a task is killed, or when a
+/// `--headless` panic ends the task that owned the span.
+pub struct TimingLayer {
+    out: Arc<Mutex<Box<dyn Write + Send>>>,
+    /// Terminal width override; `None` reads the terminal for every line, so a
+    /// resize is picked up by the next span that closes.
+    width: Option<usize>,
+}
 
 impl Default for TimingLayer {
     fn default() -> Self {
-        Self
+        Self::new()
     }
 }
 
 impl TimingLayer {
     pub fn new() -> Self {
-        Self
+        Self {
+            out: Arc::new(Mutex::new(Box::new(std::io::stderr()))),
+            width: None,
+        }
+    }
+
+    #[cfg(test)]
+    fn with_writer(out: Box<dyn Write + Send>, width: usize) -> Self {
+        Self {
+            out: Arc::new(Mutex::new(out)),
+            width: Some(width),
+        }
+    }
+
+    /// Runs `write` with the sink locked. A panic while printing leaves the
+    /// mutex poisoned; the panic hook keeps the process alive, so the next log
+    /// line takes the value back instead of losing every later line.
+    fn write(&self, write: impl FnOnce(&mut dyn Write, usize)) {
+        let mut out = self
+            .out
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        write(&mut **out, self.width.unwrap_or_else(term_width));
     }
 }
 
@@ -360,17 +354,11 @@ impl<S: Subscriber + for<'a> LookupSpan<'a>> Layer<S> for TimingLayer {
     fn on_event(&self, event: &Event<'_>, ctx: Context<'_, S>) {
         let mut fields = Fields(String::new());
         event.record(&mut fields);
-        let node = Node::Event {
-            level: *event.metadata().level(),
-            message: fields.0,
-        };
-        if let Some(span_ref) = ctx.event_span(event)
-            && let Some(state) = span_ref.extensions_mut().get_mut::<SpanState>()
-        {
-            state.children.push(node);
-            return;
-        }
-        print_root(&node);
+        let level = *event.metadata().level();
+        // An event is indented like a child of the span it was recorded in;
+        // `scope()` yields that span and its ancestors.
+        let depth = ctx.event_span(event).map_or(0, |span| span.scope().count());
+        self.write(|out, _| print_event(out, &level, &fields.0, depth));
     }
 
     fn on_close(&self, id: Id, ctx: Context<'_, S>) {
@@ -394,7 +382,7 @@ impl<S: Subscriber + for<'a> LookupSpan<'a>> Layer<S> for TimingLayer {
             state.start.duration_since(root_start)
         };
 
-        let node = Node::Span {
+        let node = Node {
             name: state.name,
             fields: state.fields,
             duration,
@@ -407,13 +395,14 @@ impl<S: Subscriber + for<'a> LookupSpan<'a>> Layer<S> for TimingLayer {
             ps.children.push(node);
             return;
         }
-        print_root(&node);
+        self.write(|out, width| print_root(out, width, &node));
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tracing_subscriber::layer::SubscriberExt as _;
 
     /// Compute the visible width of `gutter + label + fill` for a span line.
     /// This must equal `bar_start` for bars to align.
@@ -515,5 +504,106 @@ mod tests {
     #[test]
     fn truncate_tiny() {
         assert_eq!(truncate("hello", 2), "..");
+    }
+
+    /// Collects everything the layer prints so a test can read it while a span
+    /// is still open.
+    #[derive(Clone, Default)]
+    struct Capture(Arc<Mutex<Vec<u8>>>);
+
+    impl Capture {
+        fn text(&self) -> String {
+            let bytes = self.0.lock().unwrap_or_else(|p| p.into_inner()).clone();
+            String::from_utf8(bytes).expect("the layer writes UTF-8")
+        }
+    }
+
+    impl Write for Capture {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    fn layer_with_capture() -> (TimingLayer, Capture) {
+        let capture = Capture::default();
+        (
+            TimingLayer::with_writer(Box::new(capture.clone()), 120),
+            capture,
+        )
+    }
+
+    #[test]
+    fn an_event_is_written_before_its_span_closes() {
+        let (layer, output) = layer_with_capture();
+        let subscriber = tracing_subscriber::registry().with(layer);
+
+        tracing::subscriber::with_default(subscriber, || {
+            let span = tracing::info_span!("download_packages", page = 1u64);
+            let _entered = span.enter();
+            tracing::info!("fetching torch package");
+
+            // The span is still open here; its event must already be on the
+            // sink, because the process may be killed before the span closes.
+            let during = output.text();
+            assert!(
+                during.contains("fetching torch package"),
+                "the event is buffered until the span closes: {during:?}"
+            );
+            assert!(
+                !during.contains("download_packages"),
+                "the span line must still wait for the span to close: {during:?}"
+            );
+        });
+
+        let after = output.text();
+        assert!(
+            after.contains("download_packages"),
+            "the span line is missing after the span closed: {after:?}"
+        );
+        assert_eq!(
+            after.matches("fetching torch package").count(),
+            1,
+            "the event is printed once, not replayed with the span tree: {after:?}"
+        );
+    }
+
+    #[test]
+    fn an_event_outside_a_span_is_written_immediately() {
+        let (layer, output) = layer_with_capture();
+        let subscriber = tracing_subscriber::registry().with(layer);
+
+        tracing::subscriber::with_default(subscriber, || {
+            tracing::warn!("package store is cold");
+            assert!(output.text().contains("package store is cold"));
+        });
+    }
+
+    #[test]
+    fn nested_events_keep_the_depth_of_their_span() {
+        let (layer, output) = layer_with_capture();
+        let subscriber = tracing_subscriber::registry().with(layer);
+
+        tracing::subscriber::with_default(subscriber, || {
+            let outer = tracing::info_span!("pipeline");
+            let _outer = outer.enter();
+            tracing::info!("stage started");
+            let inner = tracing::info_span!("ocr");
+            let _inner = inner.enter();
+            tracing::info!("reading page");
+        });
+
+        let text = output.text();
+        assert!(
+            text.contains("stage started") && text.contains("reading page"),
+            "both events were written: {text:?}"
+        );
     }
 }
