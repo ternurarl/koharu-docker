@@ -73,18 +73,7 @@ impl Flux2ImageProcessor {
         .sqrt();
         let width = (f64::from(image.width()) * scale).floor().max(1.0) as u32;
         let height = (f64::from(image.height()) * scale).floor().max(1.0) as u32;
-        let source = image.to_rgb8();
-        let mut resized = RgbImage::new(width, height);
-        Resizer::new()
-            .resize(
-                &source,
-                &mut resized,
-                &ResizeOptions::new()
-                    .resize_alg(ResizeAlg::Convolution(FilterType::Lanczos3))
-                    .use_alpha(false),
-            )
-            .expect("source and destination images have the same pixel type");
-        DynamicImage::ImageRgb8(resized)
+        DynamicImage::ImageRgb8(resize_lanczos(&image.to_rgb8(), width, height))
     }
 
     // https://github.com/huggingface/diffusers/blob/a37f6f8394ac2a7ee8360c3abea811efe54512b1/src/diffusers/image_processor.py#L288-L375
@@ -162,56 +151,57 @@ impl Flux2ImageProcessor {
         ))
     }
 
+    /// Fits `image` inside `width`x`height` and fills the band left over on the
+    /// shorter side with the edge row or column it touches.
+    ///
+    /// https://github.com/huggingface/diffusers/blob/a37f6f8394ac2a7ee8360c3abea811efe54512b1/src/diffusers/image_processor.py#L1088-L1148
     pub(super) fn _resize_and_fill(image: &DynamicImage, width: u32, height: u32) -> DynamicImage {
         let ratio = f64::from(width) / f64::from(height);
         let source_ratio = f64::from(image.width()) / f64::from(image.height());
-        let resized_width = if ratio > source_ratio {
-            width
+        // Fitting, rather than covering, keeps both sides of the centring
+        // subtraction non-negative. The covering form this replaces could
+        // compute a resized side larger than the target, and the unsigned
+        // difference then underflowed.
+        let (resized_width, resized_height) = if ratio < source_ratio {
+            (width, fitted_side(image.height(), width, image.width()))
         } else {
-            image.width() * height / image.height()
+            (fitted_side(image.width(), height, image.height()), height)
         };
-        let resized_height = if ratio <= source_ratio {
-            height
-        } else {
-            image.height() * width / image.width()
-        };
-        let source = image.to_rgb8();
-        let mut resized = RgbImage::new(resized_width, resized_height);
-        Resizer::new()
-            .resize(
-                &source,
-                &mut resized,
-                &ResizeOptions::new()
-                    .resize_alg(ResizeAlg::Convolution(FilterType::Lanczos3))
-                    .use_alpha(false),
-            )
-            .expect("source and destination images have the same pixel type");
+        let resized = resize_lanczos(&image.to_rgb8(), resized_width, resized_height);
         let mut output = RgbImage::new(width, height);
-        image::imageops::overlay(
-            &mut output,
-            &resized,
-            i64::from((width - resized_width) / 2),
-            i64::from((height - resized_height) / 2),
-        );
+        let left = (width - resized_width) / 2;
+        let top = (height - resized_height) / 2;
+        image::imageops::overlay(&mut output, &resized, i64::from(left), i64::from(top));
+        extend_edges(&mut output, left, top, resized_width, resized_height);
         DynamicImage::ImageRgb8(output)
     }
 
+    /// Scales `image` to cover `width`x`height`, keeps the centre, and so
+    /// always returns exactly `width`x`height`.
+    ///
+    /// https://github.com/huggingface/diffusers/blob/a37f6f8394ac2a7ee8360c3abea811efe54512b1/src/diffusers/image_processor.py#L1150-L1204
     pub(super) fn _resize_and_crop(
         image: &DynamicImage,
         width: u32,
         height: u32,
     ) -> Result<DynamicImage> {
-        ensure!(
-            image.width() >= width && image.height() >= height,
-            "cannot center-crop {}x{} image to {}x{}",
-            image.width(),
-            image.height(),
-            width,
-            height
+        ensure!(width > 0 && height > 0, "cannot crop to an empty size");
+        let ratio = f64::from(width) / f64::from(height);
+        let source_ratio = f64::from(image.width()) / f64::from(image.height());
+        let (resized_width, resized_height) = if ratio > source_ratio {
+            (width, fitted_side(image.height(), width, image.width()))
+        } else {
+            (fitted_side(image.width(), height, image.height()), height)
+        };
+        let resized = resize_lanczos(&image.to_rgb8(), resized_width, resized_height);
+        let mut output = RgbImage::new(width, height);
+        image::imageops::overlay(
+            &mut output,
+            &resized,
+            i64::from(width / 2) - i64::from(resized_width / 2),
+            i64::from(height / 2) - i64::from(resized_height / 2),
         );
-        let left = (image.width() - width) / 2;
-        let top = (image.height() - height) / 2;
-        Ok(image.crop_imm(left, top, width, height))
+        Ok(DynamicImage::ImageRgb8(output))
     }
 
     pub(super) fn binarize(image: &mut GrayImage) {
@@ -253,9 +243,91 @@ impl Flux2ImageProcessor {
     }
 }
 
+/// Resizes an RGB image with the Lanczos3 filter that upstream's
+/// `PIL_INTERPOLATION["lanczos"]` selects.
+fn resize_lanczos(image: &RgbImage, width: u32, height: u32) -> RgbImage {
+    if image.dimensions() == (width, height) {
+        return image.clone();
+    }
+    let mut output = RgbImage::new(width, height);
+    Resizer::new()
+        .resize(
+            image,
+            &mut output,
+            &ResizeOptions::new()
+                .resize_alg(ResizeAlg::Convolution(FilterType::Lanczos3))
+                .use_alpha(false),
+        )
+        .expect("source and destination images have the same pixel type");
+    output
+}
+
+/// One side of a resized image: `side * target / source`, at least one pixel.
+fn fitted_side(side: u32, target: u32, source: u32) -> u32 {
+    let fitted = u64::from(side) * u64::from(target) / u64::from(source);
+    u32::try_from(fitted).unwrap_or(u32::MAX).max(1)
+}
+
+/// Extends the fitted image into the bands around it with the edge row or
+/// column it touches, which is what upstream's degenerate-box resize of that
+/// row or column produces.
+///
+/// Divergence: upstream fills only the symmetric bands of a differing aspect
+/// ratio, so an odd difference leaves one row or column black. Filling every
+/// uncovered row and column keeps that seam out of an inpainted crop.
+fn extend_edges(
+    output: &mut RgbImage,
+    left: u32,
+    top: u32,
+    resized_width: u32,
+    resized_height: u32,
+) {
+    const CHANNELS: usize = 3;
+    let (width, height) = output.dimensions();
+    let stride = width as usize * CHANNELS;
+    let right = left + resized_width;
+    let bottom = top + resized_height;
+    let raw: &mut [u8] = output;
+
+    // The bands above and below repeat the fitted edge row.
+    let mut row = vec![0_u8; stride];
+    if top > 0 {
+        row.copy_from_slice(&raw[top as usize * stride..][..stride]);
+        for y in 0..top as usize {
+            raw[y * stride..][..stride].copy_from_slice(&row);
+        }
+    }
+    if bottom < height {
+        row.copy_from_slice(&raw[(bottom - 1) as usize * stride..][..stride]);
+        for y in bottom as usize..height as usize {
+            raw[y * stride..][..stride].copy_from_slice(&row);
+        }
+    }
+
+    // The bands on either side repeat the fitted edge column of every row,
+    // including the rows just filled.
+    for y in 0..height as usize {
+        let row = &mut raw[y * stride..][..stride];
+        if left > 0 {
+            let sample = left as usize * CHANNELS;
+            let edge = [row[sample], row[sample + 1], row[sample + 2]];
+            for x in 0..left as usize {
+                row[x * CHANNELS..][..CHANNELS].copy_from_slice(&edge);
+            }
+        }
+        if right < width {
+            let sample = (right as usize - 1) * CHANNELS;
+            let edge = [row[sample], row[sample + 1], row[sample + 2]];
+            for x in right as usize..width as usize {
+                row[x * CHANNELS..][..CHANNELS].copy_from_slice(&edge);
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use image::{GrayImage, Luma, Rgb, RgbImage};
+    use image::{DynamicImage, GrayImage, Luma, Rgb, RgbImage};
 
     use super::Flux2ImageProcessor;
 
@@ -270,5 +342,80 @@ mod tests {
 
         assert_eq!(output.get_pixel(0, 0), initial.get_pixel(0, 0));
         assert_eq!(output.get_pixel(1, 0), &Rgb([200, 210, 220]));
+    }
+
+    fn source(width: u32, height: u32) -> DynamicImage {
+        let mut image = RgbImage::new(width, height);
+        for (x, y, pixel) in image.enumerate_pixels_mut() {
+            *pixel = Rgb([x as u8, y as u8, 7]);
+        }
+        DynamicImage::ImageRgb8(image)
+    }
+
+    #[test]
+    fn resize_and_fill_repeats_the_edge_row_above_and_below() {
+        // 40x20 into 40x50: the fit touches the width, so the bands repeat the
+        // first and last fitted rows. The covering form this replaces resized
+        // to 100x50 and underflowed `50 - 100`.
+        let output = Flux2ImageProcessor::_resize_and_fill(&source(40, 20), 40, 50).to_rgb8();
+
+        assert_eq!(output.dimensions(), (40, 50));
+        for y in 0..15 {
+            assert_eq!(output.get_pixel(3, y), &Rgb([3, 0, 7]));
+        }
+        for y in 35..50 {
+            assert_eq!(output.get_pixel(3, y), &Rgb([3, 19, 7]));
+        }
+        assert_eq!(output.get_pixel(3, 15), &Rgb([3, 0, 7]));
+        assert_eq!(output.get_pixel(3, 34), &Rgb([3, 19, 7]));
+    }
+
+    #[test]
+    fn resize_and_fill_repeats_the_edge_column_on_either_side() {
+        // 40x40 into 100x40: the fit touches the height, so the bands repeat
+        // the first and last fitted columns.
+        let output = Flux2ImageProcessor::_resize_and_fill(&source(40, 40), 100, 40).to_rgb8();
+
+        assert_eq!(output.dimensions(), (100, 40));
+        for x in 0..30 {
+            assert_eq!(output.get_pixel(x, 5), &Rgb([0, 5, 7]));
+        }
+        for x in 70..100 {
+            assert_eq!(output.get_pixel(x, 5), &Rgb([39, 5, 7]));
+        }
+    }
+
+    #[test]
+    fn resize_and_crop_scales_the_source_to_cover_the_target() {
+        // 40x20 into 100x100: the source covers the target only after scaling
+        // to 200x100, and the centre 100 pixels are kept.
+        let output = Flux2ImageProcessor::_resize_and_crop(&source(40, 20), 100, 100)
+            .unwrap()
+            .to_rgb8();
+
+        assert_eq!(output.dimensions(), (100, 100));
+        assert!(output.pixels().all(|pixel| pixel.0[2] == 7));
+    }
+
+    #[test]
+    fn overlay_scales_a_generated_image_back_into_the_crop_region() {
+        let initial = RgbImage::from_pixel(20, 20, Rgb([1, 2, 3]));
+        let generated = RgbImage::from_pixel(40, 40, Rgb([200, 100, 50]));
+        // The crop is the 10x10 region at (5, 5), and the generated image is
+        // 40x40, so it has to be scaled back to the crop size first.
+        let mut mask = GrayImage::new(20, 20);
+        for y in 5..15 {
+            for x in 5..15 {
+                mask.put_pixel(x, y, Luma([u8::MAX]));
+            }
+        }
+
+        let output =
+            Flux2ImageProcessor::apply_overlay(&mask, &initial, generated, Some((5, 5, 15, 15)))
+                .unwrap();
+
+        assert_eq!(output.dimensions(), (20, 20));
+        assert_eq!(output.get_pixel(10, 10), &Rgb([200, 100, 50]));
+        assert_eq!(output.get_pixel(0, 0), &Rgb([1, 2, 3]));
     }
 }

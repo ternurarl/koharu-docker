@@ -68,6 +68,19 @@ pub(super) struct MaskFeatures {
     bias: Tensor,
 }
 
+#[cfg(test)]
+impl MaskFeatures {
+    /// Hands the projection inputs over directly, so postprocessing can be
+    /// tested without running the segmentation head.
+    pub(super) fn from_parts(spatial: Tensor, query: Tensor, bias: Tensor) -> Self {
+        Self {
+            spatial,
+            query,
+            bias,
+        }
+    }
+}
+
 impl MaskFeatures {
     /// Projects the masks of `queries` only, returning `[K, mask_h, mask_w]`.
     ///

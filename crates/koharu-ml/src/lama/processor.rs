@@ -146,9 +146,11 @@ impl InpaintModel {
 
 fn resize_dimensions(width: u32, height: u32, size_limit: u32) -> (u32, u32) {
     let ratio = size_limit as f64 / width.max(height) as f64;
+    // A page whose short side is under a pixel of the limit rounds to zero,
+    // which leaves nothing to resize or convolve.
     (
-        (width as f64 * ratio + 0.5) as u32,
-        (height as f64 * ratio + 0.5) as u32,
+        ((width as f64 * ratio + 0.5) as u32).max(1),
+        ((height as f64 * ratio + 0.5) as u32).max(1),
     )
 }
 
@@ -251,10 +253,14 @@ fn crop_box(
     let center_x = (i64::from(left) + i64::from(right)) / 2;
     let center_y = (i64::from(top) + i64::from(bottom)) / 2;
 
+    // The far edges follow from the near ones, so the crop is exactly
+    // `crop_width` wide and `crop_height` tall. Centring both edges
+    // independently halves an odd size twice, which drops the last column or
+    // row and collapses a one-pixel box with no margin to an empty crop.
     let raw_left = center_x - crop_width / 2;
-    let raw_right = center_x + crop_width / 2;
+    let raw_right = raw_left + crop_width;
     let raw_top = center_y - crop_height / 2;
-    let raw_bottom = center_y + crop_height / 2;
+    let raw_bottom = raw_top + crop_height;
 
     let mut left = raw_left.max(0);
     let mut right = raw_right.min(image_width);
@@ -333,5 +339,60 @@ fn symmetric_index(index: u32, length: u32) -> u32 {
         index
     } else {
         length * 2 - index - 1
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use image::{GrayImage, Luma};
+
+    use super::{boxes_from_mask, crop_box, resize_dimensions};
+
+    #[test]
+    fn a_one_pixel_mask_yields_a_one_pixel_box() {
+        let mut mask = GrayImage::new(8, 8);
+        mask.put_pixel(3, 4, Luma([255]));
+
+        assert_eq!(boxes_from_mask(&mask), vec![[3, 4, 4, 5]]);
+    }
+
+    #[test]
+    fn crop_box_covers_a_one_pixel_box_without_a_margin() {
+        // Halving a one-pixel width twice used to collapse both edges onto the
+        // same coordinate, which reached the model as an empty crop.
+        assert_eq!(crop_box(20, 20, [5, 5, 6, 6], 0), [5, 5, 6, 6]);
+        assert_eq!(crop_box(20, 20, [5, 5, 6, 6], 2), [3, 3, 8, 8]);
+    }
+
+    #[test]
+    fn crop_box_keeps_every_column_of_an_odd_box() {
+        // An odd width with the default margin used to lose its last column.
+        assert_eq!(crop_box(40, 40, [5, 3, 12, 9], 2), [3, 1, 14, 11]);
+        assert_eq!(crop_box(40, 40, [5, 3, 12, 9], 0), [5, 3, 12, 9]);
+    }
+
+    #[test]
+    fn crop_box_covers_the_mask_and_stays_inside_the_image() {
+        for margin in 0..=3 {
+            for width in 1..=5 {
+                for height in 1..=5 {
+                    let [left, top, right, bottom] = [7, 9, 7 + width, 9 + height];
+                    let crop = crop_box(32, 32, [left, top, right, bottom], margin);
+                    let [crop_left, crop_top, crop_right, crop_bottom] = crop;
+                    assert!(crop_right > crop_left && crop_bottom > crop_top);
+                    assert!(crop_left <= left && crop_right >= right);
+                    assert!(crop_top <= top && crop_bottom >= bottom);
+                }
+            }
+        }
+        // Clamping at the image edge keeps the requested size when it fits.
+        assert_eq!(crop_box(20, 20, [16, 16, 19, 19], 4), [9, 9, 20, 20]);
+    }
+
+    #[test]
+    fn resize_dimensions_keeps_both_sides_positive() {
+        assert_eq!(resize_dimensions(1, 10_000, 100), (1, 100));
+        assert_eq!(resize_dimensions(10_000, 1, 100), (100, 1));
+        assert_eq!(resize_dimensions(2_000, 1_000, 1_280), (1_280, 640));
     }
 }
