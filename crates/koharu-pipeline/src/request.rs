@@ -116,11 +116,93 @@ impl StopToken {
     /// the child, which has its own flag.
     pub async fn cancelled(&self) {
         loop {
-            let notified = self.0.notify.notified();
+            let notified = self.armed();
             if self.stopped() {
                 return;
             }
             notified.await;
+        }
+    }
+
+    /// Returns a notification future that is registered before the caller
+    /// reads [`Self::stopped`].
+    ///
+    /// `Notify::notified` joins the waiter list on its first poll, so the waiter
+    /// order this wait depends on is otherwise implicit: `enable` puts the
+    /// waiter in the list here, before the flag is read, instead of leaving the
+    /// registration to whichever poll happens to come next.
+    fn armed(&self) -> std::pin::Pin<Box<tokio::sync::futures::Notified<'_>>> {
+        let mut notified = Box::pin(self.0.notify.notified());
+        notified.as_mut().enable();
+        notified
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    use std::time::Duration;
+
+    #[tokio::test]
+    async fn a_stop_before_the_wait_still_resolves_it() {
+        let stop = StopToken::default();
+        stop.stop();
+        tokio::time::timeout(Duration::from_secs(1), stop.cancelled())
+            .await
+            .expect("a stopped token must resolve immediately");
+    }
+
+    /// A signal that lands between arming and the first poll must still wake the
+    /// waiter. `notify_waiters` leaves no permit behind, so this only holds
+    /// because the waiter is registered before the signal is sent.
+    #[tokio::test]
+    async fn arming_before_the_signal_keeps_the_wakeup() {
+        let stop = StopToken::default();
+        let armed = stop.armed();
+        stop.stop();
+        tokio::time::timeout(Duration::from_secs(1), armed)
+            .await
+            .expect("an armed waiter must see a signal sent before its first poll");
+    }
+
+    #[tokio::test]
+    async fn every_waiter_of_one_token_wakes() {
+        let stop = StopToken::default();
+        let waiters = (0..4)
+            .map(|_| {
+                let stop = stop.clone();
+                tokio::spawn(async move { stop.cancelled().await })
+            })
+            .collect::<Vec<_>>();
+        tokio::task::yield_now().await;
+        stop.stop();
+        for waiter in waiters {
+            tokio::time::timeout(Duration::from_secs(1), waiter)
+                .await
+                .expect("every waiter must wake")
+                .unwrap();
+        }
+    }
+
+    /// A cancellation that races the wait must never be lost: every interleaving
+    /// of `stop()` and `cancelled()` has to resolve.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_cancellation_racing_the_wait_is_never_lost() {
+        for _ in 0..500 {
+            let stop = StopToken::default();
+            let waiter = {
+                let stop = stop.clone();
+                tokio::spawn(async move { stop.cancelled().await })
+            };
+            tokio::spawn({
+                let stop = stop.clone();
+                async move { stop.stop() }
+            });
+            tokio::time::timeout(Duration::from_secs(2), waiter)
+                .await
+                .expect("a racing cancellation must wake the waiter")
+                .unwrap();
         }
     }
 }

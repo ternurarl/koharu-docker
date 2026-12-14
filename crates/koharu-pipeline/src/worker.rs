@@ -15,17 +15,18 @@ use std::{
 };
 
 use anyhow::{Context as _, Result, anyhow, bail};
+use koharu_config::Config;
 use koharu_scene::{Patch, PatchTransfer, Revision, Snapshot};
 use revision::{DeserializeRevisioned, SerializeRevisioned};
 use secrecy::zeroize::Zeroize;
 use tokio::{
-    io::{AsyncReadExt as _, AsyncWriteExt as _},
+    io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _},
     process::Command,
 };
 
 use crate::{
-    Committer, ErrorKind, Pipeline, PipelineError, Report, Request, RunStatus, Stage, StageOutput,
-    StopToken,
+    Committer, ErrorKind, Pipeline, PipelineConfig, PipelineError, Report, Request, RunStatus,
+    Stage, StageOutput, StopToken,
     pipeline::TaskRelease,
     progress::{self, Progress},
 };
@@ -38,10 +39,15 @@ const FRAME_LIMIT: usize = 512 * 1024 * 1024;
 /// The child works on a scratch copy of `snapshot`, so it never takes the
 /// project lock the parent already holds. Every patch the child commits is
 /// committed again by `committer` on the parent's session, in the same order.
+///
+/// `config` is the configuration the parent is running with, not the one the
+/// configuration file holds: a command line override exists only in the
+/// parent's memory, so the child cannot read it back by itself.
 pub(crate) async fn execute(
     snapshot: Snapshot,
     request: Request,
     committer: &mut dyn Committer,
+    config: WorkerConfig,
 ) -> Result<TaskRelease> {
     let scratch = tempfile::tempdir().context("failed to create the task scratch project")?;
     export_scene(&snapshot, scratch.path()).await?;
@@ -71,7 +77,7 @@ pub(crate) async fn execute(
     // its own, and the child stamps every transfer with them.
     let project = snapshot.project_id().document();
     let base = snapshot.revision();
-    let assignment = WorkerAssignment::from_request(request, project, base)?;
+    let assignment = WorkerAssignment::from_request(request, project, base, config)?;
     let mut input = encode(&assignment)?;
     stdin
         .write_all(&input)
@@ -91,42 +97,25 @@ pub(crate) async fn execute(
         let _ = stdin.write_all(&[1]).await;
     };
     let read = async {
-        let mut scene = snapshot;
-        let mut outcome = None;
+        let mut forwarder = Forwarder::new(snapshot, progress, committer);
         loop {
             let Some(frame) = read_frame(&mut stdout).await? else {
                 break;
             };
-            match decode::<WorkerEvent>(&frame)? {
-                WorkerEvent::Progress(event) => {
-                    progress::emit(progress.as_ref(), event.try_into()?);
-                }
-                WorkerEvent::Patch(transfer) => {
-                    let stage = parse_stage(&transfer.stage)?;
-                    let page = transfer.page;
-                    let patch = Patch::from_transfer(&scene, transfer)
-                        .context("task subprocess returned a patch for a different scene")?;
-                    scene = committer
-                        .commit(StageOutput { page, stage, patch })
-                        .await
-                        .with_context(|| {
-                            format!("failed to commit {stage} output for page {page}")
-                        })?;
-                }
-                WorkerEvent::Finished(finished) => {
-                    outcome = Some(finished);
-                    break;
-                }
+            if let Some(outcome) = forwarder.apply(decode::<WorkerEvent>(&frame)?).await? {
+                return Ok((outcome, forwarder.scene.revision()));
             }
         }
-        outcome.context("task subprocess closed its output before reporting an outcome")
+        Err(anyhow!(
+            "task subprocess closed its output before reporting an outcome"
+        ))
     };
 
     // The outcome always comes from `read`. Cancelling only has to deliver the
     // stop byte, after which the child finishes the run and reports the same
     // outcome, so the two branches never compete over what the caller sees.
     tokio::pin!(read);
-    let finished = tokio::select! {
+    let (finished, final_revision) = tokio::select! {
         outcome = &mut read => outcome?,
         () = cancel => read.await?,
     };
@@ -145,7 +134,57 @@ pub(crate) async fn execute(
     // The child has its own stop flag. The parent's token stays as the caller
     // left it, so a caller can reuse it for the next task.
     let _scratch = scratch;
-    finished.into_release()
+    finished.into_release(base, final_revision)
+}
+
+/// Applies one task subprocess event stream to the parent's session.
+///
+/// The parent owns the revision sequence: each committed patch advances its
+/// session by one revision, and the child's stamp for the next transfer is
+/// checked against the snapshot this struct holds. The parent's own base and
+/// final revision are what a caller reads in the report, because the child's
+/// scratch copy numbers its revisions from its own first commit.
+struct Forwarder<'a> {
+    scene: Snapshot,
+    progress: Option<crate::ProgressSink>,
+    committer: &'a mut dyn Committer,
+}
+
+impl<'a> Forwarder<'a> {
+    fn new(
+        scene: Snapshot,
+        progress: Option<crate::ProgressSink>,
+        committer: &'a mut dyn Committer,
+    ) -> Self {
+        Self {
+            scene,
+            progress,
+            committer,
+        }
+    }
+
+    /// Applies one event and returns the outcome once the child reports it.
+    async fn apply(&mut self, event: WorkerEvent) -> Result<Option<WorkerOutcome>> {
+        match event {
+            WorkerEvent::Progress(event) => {
+                progress::emit(self.progress.as_ref(), event.try_into()?);
+                Ok(None)
+            }
+            WorkerEvent::Patch(transfer) => {
+                let stage = parse_stage(&transfer.stage)?;
+                let page = transfer.page;
+                let patch = Patch::from_transfer(&self.scene, transfer)
+                    .context("task subprocess returned a patch for a different scene")?;
+                self.scene = self
+                    .committer
+                    .commit(StageOutput { page, stage, patch })
+                    .await
+                    .with_context(|| format!("failed to commit {stage} output for page {page}"))?;
+                Ok(None)
+            }
+            WorkerEvent::Finished(finished) => Ok(Some(finished)),
+        }
+    }
 }
 
 /// Locates the task subprocess binary next to the running executable.
@@ -244,27 +283,23 @@ async fn run_assignment(
         WorkerRuntime::Gpu => koharu_ml::init_gpu().await?,
         WorkerRuntime::Full => koharu_ml::init().await?,
     };
-    let pipeline = Pipeline::from_config(
-        crate::PipelineConfig::load()?,
-        koharu_translator::ProvidersConfig::load()?,
-        device,
-    )?;
-    let mut session = koharu_scene::Session::open(project).await?;
-    let snapshot = session.snapshot();
+    let document = assignment.project;
+    let mut base = assignment.base;
+    let (mut request, config) = assignment.into_parts()?;
+    request.stop = stop;
     let (progress_sender, mut progress_receiver) =
         tokio::sync::mpsc::unbounded_channel::<WorkerProgress>();
-    let project = assignment.project;
-    let mut base = assignment.base;
-    let mut request = assignment.into_request()?;
-    request.stop = stop;
     request.progress = Some(Arc::new(move |event| {
         let _ = progress_sender.send(WorkerProgress::from(event));
     }));
+    let pipeline = Pipeline::from_config(config.pipeline()?, config.providers()?, device)?;
+    let mut session = koharu_scene::Session::open(project).await?;
+    let snapshot = session.snapshot();
     let mut committer = WorkerCommitter {
         output,
         session: &mut session,
         progress: &mut progress_receiver,
-        project,
+        project: document,
         base: &mut base,
     };
     let task = pipeline.execute(snapshot, request, &mut committer).await;
@@ -273,8 +308,8 @@ async fn run_assignment(
     Ok(WorkerOutcome::from_release(release))
 }
 
-struct WorkerCommitter<'a> {
-    output: &'a mut tokio::io::Stdout,
+struct WorkerCommitter<'a, W> {
+    output: &'a mut W,
     session: &'a mut koharu_scene::Session,
     progress: &'a mut tokio::sync::mpsc::UnboundedReceiver<WorkerProgress>,
     /// The parent's document. The scratch copy has a different one.
@@ -284,7 +319,7 @@ struct WorkerCommitter<'a> {
 }
 
 #[async_trait::async_trait]
-impl Committer for WorkerCommitter<'_> {
+impl<W: AsyncWrite + Unpin + Send> Committer for WorkerCommitter<'_, W> {
     async fn commit(&mut self, output: StageOutput) -> Result<Snapshot> {
         self.drain_progress().await?;
         let stage = output.stage.to_string();
@@ -292,11 +327,21 @@ impl Committer for WorkerCommitter<'_> {
         // The patch was built against the scratch copy, whose document and
         // revision the parent would reject. The parent commits these in order
         // and nothing else writes to its session during the task, so its
-        // revision advances by one per commit.
+        // revision advances by one per forwarded patch.
         let mut transfer = output.patch.to_transfer(stage, page);
         transfer.project = self.project;
         transfer.base = *self.base;
+        let previous = self.session.snapshot().revision();
         let snapshot = self.session.commit(output.patch).await?.snapshot;
+        // `Session::commit` returns the revision unchanged for a patch with no
+        // operations, and the parent's commit of the rebuilt transfer does the
+        // same. Forwarding such a stage would move this side's stamp one
+        // revision past the parent, and every later transfer would be rejected
+        // with `RevisionConflict`; a stage that changed nothing sends no patch,
+        // exactly as the parent's own session would advance nothing for it.
+        if snapshot.revision() == previous {
+            return Ok(snapshot);
+        }
         write_frame(self.output, &WorkerEvent::Patch(transfer)).await?;
         *self.base = self
             .base
@@ -306,7 +351,10 @@ impl Committer for WorkerCommitter<'_> {
     }
 }
 
-impl WorkerCommitter<'_> {
+impl<W> WorkerCommitter<'_, W>
+where
+    W: AsyncWrite + Unpin,
+{
     async fn drain_progress(&mut self) -> Result<()> {
         while let Ok(progress) = self.progress.try_recv() {
             write_frame(self.output, &WorkerEvent::Progress(progress)).await?;
@@ -315,7 +363,40 @@ impl WorkerCommitter<'_> {
     }
 }
 
-#[revision::revisioned(revision = 2)]
+/// The configuration the parent is running with.
+///
+/// [`Pipeline::from_config`] receives the caller's live handles, and a command
+/// line override such as `--ocr manga-ocr` exists only in that in-memory value.
+/// The child cannot read it back from the configuration file, so the parent
+/// serializes what it is actually running with.
+#[revision::revisioned(revision = 1)]
+#[derive(Clone, Default)]
+pub(crate) struct WorkerConfig {
+    pipeline: String,
+    providers: String,
+}
+
+impl WorkerConfig {
+    pub(crate) fn read(
+        pipeline: &Config<PipelineConfig>,
+        providers: &Config<koharu_translator::ProvidersConfig>,
+    ) -> Result<Self> {
+        Ok(Self {
+            pipeline: serde_json::to_string(&*pipeline.read()?)?,
+            providers: serde_json::to_string(&*providers.read()?)?,
+        })
+    }
+
+    fn pipeline(&self) -> Result<Config<PipelineConfig>> {
+        Ok(Config::memory(serde_json::from_str(&self.pipeline)?))
+    }
+
+    fn providers(&self) -> Result<Config<koharu_translator::ProvidersConfig>> {
+        Ok(Config::memory(serde_json::from_str(&self.providers)?))
+    }
+}
+
+#[revision::revisioned(revision = 3)]
 #[derive(Clone)]
 struct WorkerAssignment {
     operation: String,
@@ -335,6 +416,9 @@ struct WorkerAssignment {
     /// only place the keys cross the process boundary.
     #[revision(start = 2)]
     secrets: koharu_translator::ProviderSecrets,
+    /// The configuration the parent is running with.
+    #[revision(start = 3)]
+    config: WorkerConfig,
 }
 
 /// Which ML runtimes the parent initialized, so the child initializes the same
@@ -375,6 +459,7 @@ impl WorkerAssignment {
         request: Request,
         project: koharu_scene::DocumentId,
         base: Revision,
+        config: WorkerConfig,
     ) -> Result<Self> {
         Ok(Self {
             operation: serde_json::to_string(&request.operation)?,
@@ -388,21 +473,26 @@ impl WorkerAssignment {
             runtime: WorkerRuntime::current(),
             store: koharu_runtime::Store::root().display().to_string(),
             secrets: request.secrets,
+            config,
         })
     }
 
-    fn into_request(self) -> Result<Request> {
-        Ok(Request {
-            operation: serde_json::from_str(&self.operation)?,
-            scope: serde_json::from_str(&self.scope)?,
-            stop: StopToken::default(),
-            progress: None,
-            inpainting_mask: self.inpainting_mask.map(|mask| crate::InpaintingMask {
-                page: mask.page,
-                png: Arc::from(mask.png),
-            }),
-            secrets: self.secrets,
-        })
+    /// The request the child runs and the configuration it runs with.
+    fn into_parts(self) -> Result<(Request, WorkerConfig)> {
+        Ok((
+            Request {
+                operation: serde_json::from_str(&self.operation)?,
+                scope: serde_json::from_str(&self.scope)?,
+                stop: StopToken::default(),
+                progress: None,
+                inpainting_mask: self.inpainting_mask.map(|mask| crate::InpaintingMask {
+                    page: mask.page,
+                    png: Arc::from(mask.png),
+                }),
+                secrets: self.secrets,
+            },
+            self.config,
+        ))
     }
 }
 
@@ -527,8 +617,6 @@ enum WorkerOutcome {
 #[revision::revisioned(revision = 1)]
 struct WorkerReport {
     status: WorkerStatus,
-    base: koharu_scene::Revision,
-    final_revision: koharu_scene::Revision,
     completed: u64,
     total: u64,
     elapsed_ms: u64,
@@ -576,25 +664,40 @@ impl WorkerOutcome {
                     RunStatus::Completed => WorkerStatus::Completed,
                     RunStatus::Stopped => WorkerStatus::Stopped,
                 },
-                base: report.base,
-                final_revision: report.final_revision,
                 completed: u64::try_from(report.completed).unwrap_or(u64::MAX),
                 total: u64::try_from(report.total).unwrap_or(u64::MAX),
                 elapsed_ms: u64::try_from(report.elapsed.as_millis()).unwrap_or(u64::MAX),
                 released_models,
                 image_cache_items,
             }),
-            Err(error) => Self::Failed(WorkerFailure {
-                stage: error.stage.map(|stage| stage.to_string()),
-                kind: WorkerErrorKind::from(error.kind),
-                message: format!("{error:#}"),
-                released_models,
-                image_cache_items,
-            }),
+            Err(error) => {
+                // The chain below the summary names provider endpoints, the
+                // runtime package store, and local file paths. It stays in the
+                // log of the process that produced it; only the summary
+                // crosses the boundary, because the parent shows it to callers.
+                tracing::error!(
+                    stage = error.stage.map(|stage| stage.to_string()),
+                    kind = ?error.kind,
+                    error = %format!("{error:#}"),
+                    "pipeline task failed"
+                );
+                Self::Failed(WorkerFailure {
+                    stage: error.stage.map(|stage| stage.to_string()),
+                    kind: WorkerErrorKind::from(error.kind),
+                    message: error.summary(),
+                    released_models,
+                    image_cache_items,
+                })
+            }
         }
     }
 
-    fn into_release(self) -> Result<TaskRelease> {
+    /// Builds the caller's release from the outcome and the parent's revisions.
+    ///
+    /// The child numbers its revisions in the scratch copy, so only the parent
+    /// knows which revisions of its own session this task started from and
+    /// ended at.
+    fn into_release(self, base: Revision, final_revision: Revision) -> Result<TaskRelease> {
         match self {
             Self::Completed(report) => Ok(TaskRelease {
                 result: Ok(Report {
@@ -602,8 +705,8 @@ impl WorkerOutcome {
                         WorkerStatus::Completed => RunStatus::Completed,
                         WorkerStatus::Stopped => RunStatus::Stopped,
                     },
-                    base: report.base,
-                    final_revision: report.final_revision,
+                    base,
+                    final_revision,
                     completed: usize::try_from(report.completed).unwrap_or(usize::MAX),
                     total: usize::try_from(report.total).unwrap_or(usize::MAX),
                     elapsed: Duration::from_millis(report.elapsed_ms),
@@ -626,11 +729,19 @@ impl WorkerOutcome {
 }
 
 impl WorkerFailure {
+    /// Summarizes a failure that happened outside the pipeline run.
+    ///
+    /// Same rule as [`WorkerOutcome::from_release`]: the chain is logged here
+    /// and only the outer message crosses the process boundary.
     fn from_error(error: &anyhow::Error) -> Self {
+        tracing::error!(
+            error = %format!("{error:#}"),
+            "pipeline task failed before the run started"
+        );
         Self {
             stage: None,
             kind: WorkerErrorKind::Processing,
-            message: format!("{error:#}"),
+            message: error.to_string(),
             released_models: Vec::new(),
             image_cache_items: 0,
         }
@@ -697,14 +808,20 @@ fn decode<T: DeserializeRevisioned>(frame: &[u8]) -> Result<T> {
     revision::from_slice(frame).context("failed to decode a task subprocess frame")
 }
 
-async fn write_frame(output: &mut tokio::io::Stdout, event: &WorkerEvent) -> Result<()> {
+async fn write_frame<W>(output: &mut W, event: &WorkerEvent) -> Result<()>
+where
+    W: AsyncWrite + Unpin,
+{
     let frame = encode(event)?;
     output.write_all(&frame).await?;
     output.flush().await?;
     Ok(())
 }
 
-async fn read_frame(input: &mut tokio::process::ChildStdout) -> Result<Option<Vec<u8>>> {
+async fn read_frame<R>(input: &mut R) -> Result<Option<Vec<u8>>>
+where
+    R: AsyncRead + Unpin,
+{
     let mut length = [0_u8; 4];
     match input.read_exact(&mut length).await {
         Ok(_) => {}
@@ -739,4 +856,234 @@ async fn read_assignment(input: &mut tokio::io::Stdin) -> Result<Vec<u8>> {
         .await
         .context("pipeline task assignment ended early")?;
     Ok(encoded)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    use koharu_scene::{At, EntityId, PageDraft, Session};
+
+    /// Commits forwarded patches to the parent's own session, as the
+    /// application and the headless server do.
+    struct SessionCommitter<'a>(&'a mut Session);
+
+    #[async_trait::async_trait]
+    impl Committer for SessionCommitter<'_> {
+        async fn commit(&mut self, output: StageOutput) -> Result<Snapshot> {
+            Ok(self.0.commit(output.patch).await?.snapshot)
+        }
+    }
+
+    async fn session_with_a_page() -> (Session, EntityId) {
+        let mut session = Session::memory().await.unwrap();
+        let mut page = None;
+        let patch = session
+            .snapshot()
+            .patch(|edit| {
+                page = Some(edit.add_page(PageDraft::new("page", 100.0, 100.0), At::End)?);
+                Ok(())
+            })
+            .unwrap();
+        session.commit(patch).await.unwrap();
+        (session, page.expect("page ID is assigned by the edit"))
+    }
+
+    /// A stage that changed nothing must not shift the child's revision stamp:
+    /// `Session::commit` returns the revision unchanged for a patch with no
+    /// operations on both sides of the process boundary, and a stamp that
+    /// advanced anyway fails the next stage with `RevisionConflict`.
+    #[tokio::test]
+    async fn a_stage_that_changed_nothing_keeps_the_parent_revision_in_lockstep() {
+        let (mut parent, page) = session_with_a_page().await;
+        let parent_base = parent.snapshot().revision();
+        let project = parent.project_id().document();
+
+        // The child's scratch copy, exported exactly as `execute` does.
+        let directory = tempfile::tempdir().unwrap();
+        export_scene(&parent.snapshot(), directory.path())
+            .await
+            .unwrap();
+        let mut child = Session::open(directory.path()).await.unwrap();
+
+        let (mut writer, mut reader) = tokio::io::duplex(1 << 20);
+        let (_progress_sender, mut progress) = tokio::sync::mpsc::unbounded_channel();
+        // A blank page: detection wrote nothing, so the stage patch has no
+        // operations.
+        let empty = child.snapshot().patch(|_| Ok(())).unwrap();
+        // The next stage of the same task, built on the state the empty patch
+        // leaves behind.
+        let second = child
+            .snapshot()
+            .patch(|edit| {
+                edit.add_page(PageDraft::new("second", 100.0, 100.0), At::End)?;
+                Ok(())
+            })
+            .unwrap();
+        let mut base = parent_base;
+        {
+            let mut committer = WorkerCommitter {
+                output: &mut writer,
+                session: &mut child,
+                progress: &mut progress,
+                project,
+                base: &mut base,
+            };
+            committer
+                .commit(StageOutput {
+                    page,
+                    stage: Stage::Detection,
+                    patch: empty,
+                })
+                .await
+                .unwrap();
+            committer
+                .commit(StageOutput {
+                    page,
+                    stage: Stage::Ocr,
+                    patch: second,
+                })
+                .await
+                .unwrap();
+        }
+        drop(writer);
+        assert_eq!(base, parent_base.next().unwrap(), "one forwarded patch");
+
+        let start = parent.snapshot();
+        let mut session_committer = SessionCommitter(&mut parent);
+        let mut forwarder = Forwarder::new(start, None, &mut session_committer);
+        while let Some(frame) = read_frame(&mut reader).await.unwrap() {
+            let event = decode::<WorkerEvent>(&frame).unwrap();
+            assert!(
+                forwarder.apply(event).await.is_ok(),
+                "the parent must accept every forwarded stage"
+            );
+        }
+        assert_eq!(
+            forwarder.scene.revision(),
+            parent_base.next().unwrap(),
+            "the parent advanced by exactly the one stage that changed something"
+        );
+    }
+
+    /// The configuration the caller holds reaches the assignment frame the
+    /// child decodes, including values that exist only in memory.
+    #[test]
+    fn the_assignment_carries_the_callers_live_configuration() {
+        let config = PipelineConfig {
+            ocr: crate::OcrModel::MangaOcr,
+            translation: crate::TranslationConfig {
+                model: koharu_translator::ModelSelection {
+                    provider: koharu_translator::Provider::Local,
+                    model: Some("gemma4-12b-it".to_owned()),
+                    quantization: None,
+                    vision: true,
+                    reasoning: true,
+                },
+                target_language: koharu_translator::Language::Japanese,
+                instructions: Some("Keep honorifics.".to_owned()),
+                ..crate::TranslationConfig::default()
+            },
+            detection: crate::DetectionModel::KoharuLayoutRFDetrSeg2XL(
+                crate::KoharuLayoutRFDetrSeg2XLConfig {
+                    text_threshold: Some(0.25),
+                    ..Default::default()
+                },
+            ),
+            inpainting: crate::InpaintingModel::Flux2Klein(crate::Flux2KleinConfig {
+                prompt: "Keep the line art.".to_owned(),
+            }),
+            ..PipelineConfig::default()
+        };
+        let providers = koharu_translator::ProvidersConfig::default();
+        let worker =
+            WorkerConfig::read(&Config::memory(config.clone()), &Config::memory(providers))
+                .unwrap();
+
+        let assignment = WorkerAssignment::from_request(
+            Request::default(),
+            koharu_scene::DocumentId::new(),
+            Revision::ZERO,
+            worker,
+        )
+        .unwrap();
+        let frame = encode(&assignment).unwrap();
+        let decoded: WorkerAssignment = decode(&frame[4..]).unwrap();
+        let pipeline = decoded.config.pipeline().unwrap();
+        let pipeline = pipeline.read().unwrap();
+
+        assert_eq!(pipeline.ocr, config.ocr);
+        assert_eq!(pipeline.translation, config.translation);
+        assert_eq!(pipeline.detection().unwrap(), config.detection().unwrap());
+        assert_eq!(pipeline.inpainting().unwrap(), config.inpainting().unwrap());
+    }
+
+    /// The failure chain names internal endpoints and paths, so it stays in the
+    /// child's log and only the outer summary crosses the boundary.
+    #[test]
+    fn a_failure_sent_to_the_parent_carries_only_the_outer_summary() {
+        let error = anyhow!("failed to download https://internal.example/models.tar")
+            .context("failed to load paddleocr-vl-1.6");
+        let failure = WorkerFailure::from_error(&error);
+        assert_eq!(failure.message, "failed to load paddleocr-vl-1.6");
+        assert!(!failure.message.contains("https://"));
+
+        let release = TaskRelease {
+            result: Err(PipelineError::new(
+                ErrorKind::ModelLoad,
+                Some(Stage::Ocr),
+                anyhow!("connection to https://internal.example/models.tar refused")
+                    .context("failed to load paddleocr-vl-1.6"),
+            )),
+            released_models: vec![(Stage::Ocr, true)],
+            image_cache_items: 3,
+        };
+        let outcome = WorkerOutcome::from_release(release);
+        let WorkerOutcome::Failed(failure) = &outcome else {
+            panic!("a failed release must produce a failure outcome")
+        };
+        assert_eq!(
+            failure.message,
+            "pipeline ocr failed: failed to load paddleocr-vl-1.6"
+        );
+        assert!(!failure.message.contains("https://"));
+        assert!(!failure.message.contains("internal.example"));
+
+        let base = Revision::ZERO;
+        let release = outcome.into_release(base, base).unwrap();
+        let error = release.result.unwrap_err();
+        assert_eq!(error.kind, ErrorKind::ModelLoad);
+        assert_eq!(error.stage, Some(Stage::Ocr));
+        assert_eq!(release.released_models, vec![(Stage::Ocr, true)]);
+        assert_eq!(release.image_cache_items, 3);
+        assert!(!format!("{error:#}").contains("internal.example"));
+    }
+
+    /// The report a caller reads carries the parent's revisions, not the
+    /// scratch copy's.
+    #[test]
+    fn a_completed_outcome_reports_the_parents_revisions() {
+        let release = TaskRelease {
+            result: Ok(Report {
+                status: RunStatus::Completed,
+                base: Revision::ZERO,
+                final_revision: Revision::ZERO,
+                completed: 2,
+                total: 2,
+                elapsed: Duration::from_millis(5),
+                released_models: Vec::new(),
+            }),
+            released_models: Vec::new(),
+            image_cache_items: 0,
+        };
+        let base = Revision::ZERO.next().unwrap();
+        let final_revision = base.next().unwrap();
+        let report = WorkerOutcome::from_release(release)
+            .into_release(base, final_revision)
+            .unwrap()
+            .result
+            .unwrap();
+        assert_eq!(report.base, base);
+        assert_eq!(report.final_revision, final_revision);
+    }
 }
