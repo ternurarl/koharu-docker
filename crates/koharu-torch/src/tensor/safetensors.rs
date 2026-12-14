@@ -150,27 +150,31 @@ impl VarStore {
     pub fn read_safetensors<T: AsRef<Path>>(&self, path: T) -> Result<(), TchError> {
         let file = std::fs::read(&path).map_err(|e| wrap_err(&path, e.into()))?;
         let safetensors = SafeTensors::deserialize(&file).map_err(|e| wrap_err(&path, e))?;
-        for (name, tensor) in self.variables_.lock().unwrap().named_variables.iter_mut() {
-            let view = safetensors.tensor(name).map_err(|e| wrap_err(&path, e))?;
-            let data: Tensor = view.try_into()?;
-            tensor.f_copy_(&data)?
-        }
-        Ok(())
+        crate::no_grad(|| {
+            for (name, tensor) in self.variables_.lock().unwrap().named_variables.iter_mut() {
+                let view = safetensors.tensor(name).map_err(|e| wrap_err(&path, e))?;
+                let data: Tensor = view.try_into()?;
+                tensor.f_copy_(&data)?
+            }
+            Ok(())
+        })
     }
 
     pub fn fill_safetensors<P: AsRef<Path>>(&self, path: P) -> Result<(), TchError> {
-        for (name, tensor) in Tensor::read_safetensors(path)? {
-            if let Some(s) = self
-                .variables_
-                .lock()
-                .unwrap()
-                .named_variables
-                .get_mut(&name)
-            {
-                s.f_copy_(&tensor)?
+        crate::no_grad(|| {
+            for (name, tensor) in Tensor::read_safetensors(path)? {
+                if let Some(s) = self
+                    .variables_
+                    .lock()
+                    .unwrap()
+                    .named_variables
+                    .get_mut(&name)
+                {
+                    s.f_copy_(&tensor)?
+                }
             }
-        }
-        Ok(())
+            Ok(())
+        })
     }
 }
 
