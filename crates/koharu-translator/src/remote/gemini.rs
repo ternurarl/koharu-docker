@@ -82,7 +82,7 @@ pub(super) async fn translate(
 ) -> Result<Vec<String>> {
     let api_key = koharu_secrets::get("gemini")?.context("gemini API key is not configured")?;
     let (system, user) = prompt::prompts(request)?;
-    let schema = prompt::output_schema(request.segments.len());
+    let schema = prompt::output_schema();
     let mut url =
         Url::parse(&format!("{ROOT}/{model}:generateContent")).expect("Gemini API root is valid");
     url.query_pairs_mut()
@@ -99,14 +99,18 @@ pub(super) async fn translate(
         },
     };
     let response: Response = send_json("gemini", client.post(url).json(&body)).await?;
-    let text = response
+    let text = response_text(response).context("Gemini returned no text content")?;
+    Ok(prompt::translations("gemini", &text, &request.segments)?)
+}
+
+/// Gemini streams thought summaries and non-text parts alongside the answer;
+/// only a non-thought part carrying `text` is the final translation.
+fn response_text(response: Response) -> Option<String> {
+    response
         .candidates
         .into_iter()
-        .next()
-        .and_then(|candidate| candidate.content.parts.into_iter().next())
-        .context("Gemini returned no candidate content")?
-        .text;
-    Ok(prompt::translations("gemini", &text, &request.segments)?)
+        .flat_map(|candidate| candidate.content.parts)
+        .find_map(|part| (!part.thought).then_some(part.text).flatten())
 }
 
 #[derive(Serialize)]
@@ -168,7 +172,8 @@ struct GenerationConfig {
     temperature: Option<f32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     max_output_tokens: Option<u32>,
-    thinking_config: ThinkingConfig,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    thinking_config: Option<ThinkingConfig>,
     response_mime_type: &'static str,
     response_json_schema: serde_json::Value,
 }
@@ -199,7 +204,10 @@ struct ResponseContent {
 
 #[derive(Deserialize)]
 struct ResponsePart {
-    text: String,
+    #[serde(default)]
+    thought: bool,
+    #[serde(default)]
+    text: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -207,29 +215,36 @@ struct ModelsResponse {
     models: Vec<ListedModel>,
 }
 
-/// Thinking is off unless the caller asked for it. Gemini wants an explicit
-/// control either way: omitting `thinking_config` leaves the endpoint default,
-/// which thinks on the thinking-capable models.
-fn thinking_config(reasoning: Option<bool>, model: &str) -> ThinkingConfig {
+/// Gemini accepts thinking controls only on the families that expose them.
+/// Sending `thinkingConfig` to `gemini-2.0-flash` and older models is rejected
+/// as an unknown generation-config field.
+fn thinking_config(reasoning: Option<bool>, model: &str) -> Option<ThinkingConfig> {
     let enabled = reasoning.unwrap_or(false);
-    ThinkingConfig {
-        thinking_budget: model.starts_with("gemini-2.5").then(|| {
-            if enabled {
+    if model.starts_with("gemini-2.5") {
+        Some(ThinkingConfig {
+            thinking_budget: Some(if enabled {
                 -1
             } else if model.starts_with("gemini-2.5-pro") {
                 // Gemini 2.5 Pro cannot disable thinking; 128 is its minimum budget.
                 128
             } else {
                 0
-            }
-        }),
-        thinking_level: (!model.starts_with("gemini-2.5")).then_some(if enabled {
-            "high"
-        } else if model.starts_with("gemma-4") {
-            "minimal"
-        } else {
-            "low"
-        }),
+            }),
+            thinking_level: None,
+        })
+    } else if model.starts_with("gemini-3") || model.starts_with("gemma-4") {
+        Some(ThinkingConfig {
+            thinking_budget: None,
+            thinking_level: Some(if enabled {
+                "high"
+            } else if model.starts_with("gemma-4") {
+                "minimal"
+            } else {
+                "low"
+            }),
+        })
+    } else {
+        None
     }
 }
 
@@ -254,16 +269,86 @@ mod tests {
             max_output_tokens: None,
             thinking_config: thinking_config(None, "gemini-2.0-flash"),
             response_mime_type: "application/json",
-            response_json_schema: prompt::output_schema(2),
+            response_json_schema: prompt::output_schema(),
         };
         let value = serde_json::to_value(config).unwrap();
         assert_eq!(value["responseMimeType"], "application/json");
-        assert_eq!(value["thinkingConfig"]["thinkingLevel"], "low");
-        assert_eq!(
-            value["responseJsonSchema"]["properties"]["translations"]["items"]["properties"]["id"]
-                ["maximum"],
-            1
+        assert!(value.get("thinkingConfig").is_none());
+        assert!(
+            value["responseJsonSchema"]["properties"]["translations"]
+                .get("maxItems")
+                .is_none()
         );
+    }
+
+    #[test]
+    fn omits_thinking_config_for_models_without_thinking_control() {
+        for model in [
+            "gemini-2.0-flash",
+            "gemini-2.0-flash-lite",
+            "gemini-1.5-pro",
+            "gemma-3-27b-it",
+        ] {
+            assert!(
+                thinking_config(Some(true), model).is_none(),
+                "{model} should not receive thinkingConfig"
+            );
+        }
+    }
+
+    #[test]
+    fn sends_thinking_controls_only_to_supported_families() {
+        let gemini_25 = thinking_config(None, "gemini-2.5-flash").unwrap();
+        assert_eq!(gemini_25.thinking_budget, Some(0));
+        assert_eq!(gemini_25.thinking_level, None);
+
+        let gemini_25_pro = thinking_config(Some(false), "gemini-2.5-pro").unwrap();
+        assert_eq!(gemini_25_pro.thinking_budget, Some(128));
+
+        let gemini_3 = thinking_config(Some(true), "gemini-3.7-flash").unwrap();
+        assert_eq!(gemini_3.thinking_level, Some("high"));
+        assert_eq!(gemini_3.thinking_budget, None);
+
+        let gemma_4 = thinking_config(None, "gemma-4-31b-it").unwrap();
+        assert_eq!(gemma_4.thinking_level, Some("minimal"));
+    }
+
+    #[test]
+    fn skips_thought_and_non_text_response_parts() {
+        let response: Response = serde_json::from_value(serde_json::json!({
+            "candidates": [{
+                "content": {
+                    "parts": [
+                        { "text": "internal reasoning", "thought": true },
+                        { "functionCall": { "name": "lookup" } },
+                        { "text": "final translation" }
+                    ]
+                }
+            }]
+        }))
+        .unwrap();
+
+        assert_eq!(
+            response_text(response).as_deref(),
+            Some("final translation")
+        );
+    }
+
+    #[test]
+    fn reports_a_response_without_final_text() {
+        let response: Response = serde_json::from_value(serde_json::json!({
+            "candidates": [{
+                "content": {
+                    "parts": [
+                        { "text": "only thinking", "thought": true },
+                        { "inlineData": { "mimeType": "image/png", "data": "" } }
+                    ]
+                }
+            }]
+        }))
+        .unwrap();
+
+        assert_eq!(response_text(response), None);
     }
 
     #[test]

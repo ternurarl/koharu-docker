@@ -78,7 +78,7 @@ pub(super) async fn translate(
             json_schema: JsonSchema {
                 name: "manga_translation",
                 strict: true,
-                schema: prompt::output_schema(request.segments.len()),
+                schema: prompt::output_schema(),
             },
         },
     };
@@ -270,7 +270,7 @@ mod tests {
                 json_schema: JsonSchema {
                     name: "manga_translation",
                     strict: true,
-                    schema: prompt::output_schema(2),
+                    schema: prompt::output_schema(),
                 },
             },
         };
@@ -280,9 +280,10 @@ mod tests {
         assert_eq!(value["reasoning_effort"], "none");
         assert_eq!(value["response_format"]["type"], "json_schema");
         assert_eq!(value["response_format"]["json_schema"]["strict"], true);
-        assert_eq!(
-            value["response_format"]["json_schema"]["schema"]["properties"]["translations"]["maxItems"],
-            2
+        assert!(
+            value["response_format"]["json_schema"]["schema"]["properties"]["translations"]
+                .get("maxItems")
+                .is_none()
         );
     }
 

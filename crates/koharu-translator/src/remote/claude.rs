@@ -58,17 +58,18 @@ pub(super) async fn translate(
 ) -> Result<Vec<String>> {
     let api_key = koharu_secrets::get("claude")?.context("claude API key is not configured")?;
     let (system, user) = prompt::prompts(request)?;
+    let thinking = thinking_config(generation.reasoning);
     let body = Request {
         model,
         max_tokens: generation.max_tokens.unwrap_or(8192),
         system: &system,
         messages: [Message::user(&user, request.image.as_deref())?],
-        temperature: generation.temperature,
-        thinking: thinking_config(generation.reasoning),
+        temperature: temperature(&thinking, generation.temperature),
+        thinking,
         output_config: OutputConfig {
             format: JsonOutputFormat {
                 kind: "json_schema",
-                schema: prompt::output_schema(request.segments.len()),
+                schema: prompt::output_schema(),
             },
         },
     };
@@ -116,6 +117,16 @@ fn thinking_config(reasoning: Option<bool>) -> ThinkingConfig {
         } else {
             "disabled"
         },
+    }
+}
+
+/// Adaptive thinking selects its own sampling behavior; Claude rejects an
+/// explicit temperature alongside it.
+fn temperature(thinking: &ThinkingConfig, temperature: Option<f32>) -> Option<f32> {
+    if thinking.kind == "adaptive" {
+        None
+    } else {
+        temperature
     }
 }
 
@@ -233,28 +244,41 @@ mod tests {
 
     #[test]
     fn serializes_structured_output_with_thinking() {
+        let thinking = ThinkingConfig { kind: "adaptive" };
         let body = Request {
             model: "claude-opus-4-8",
             max_tokens: 1024,
             system: "system",
             messages: [Message::user("translate", None).unwrap()],
-            temperature: None,
-            thinking: ThinkingConfig { kind: "adaptive" },
+            temperature: temperature(&thinking, Some(0.2)),
+            thinking,
             output_config: OutputConfig {
                 format: JsonOutputFormat {
                     kind: "json_schema",
-                    schema: prompt::output_schema(2),
+                    schema: prompt::output_schema(),
                 },
             },
         };
         let value = serde_json::to_value(body).unwrap();
 
         assert_eq!(value["thinking"]["type"], "adaptive");
+        assert!(value.get("temperature").is_none());
         assert_eq!(value["output_config"]["format"]["type"], "json_schema");
-        assert_eq!(
-            value["output_config"]["format"]["schema"]["properties"]["translations"]["maxItems"],
-            2
+        assert!(
+            value["output_config"]["format"]["schema"]["properties"]["translations"]
+                .get("maxItems")
+                .is_none()
         );
+    }
+
+    #[test]
+    fn adaptive_thinking_omits_the_conflicting_temperature() {
+        let adaptive = thinking_config(Some(true));
+        assert_eq!(temperature(&adaptive, Some(0.2)), None);
+
+        let disabled = thinking_config(Some(false));
+        assert_eq!(temperature(&disabled, Some(0.2)), Some(0.2));
+        assert_eq!(temperature(&disabled, None), None);
     }
 
     #[test]
