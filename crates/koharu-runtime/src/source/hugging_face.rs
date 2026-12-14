@@ -1,4 +1,7 @@
-use std::{path::PathBuf, sync::OnceLock};
+use std::{
+    path::{Component, Path, PathBuf},
+    sync::OnceLock,
+};
 
 use hf_hub::{HFClient, HFRepository, RepoType, repository::download::HFByteStream, split_id};
 
@@ -56,12 +59,13 @@ impl<'a> HuggingFaceFile<'a> {
 
     #[must_use]
     pub fn exists(self) -> bool {
-        self.path().is_file()
+        self.path().is_ok_and(|path| path.is_file())
     }
 
     #[tracing::instrument(skip_all)]
     pub async fn resolve(self) -> anyhow::Result<PathBuf> {
-        Store::file(self.path(), move |stage| async move {
+        let path = self.path()?;
+        Store::file(path, move |stage| async move {
             let client = client()?;
             let (owner, name) = split_id(self.repository);
             download::receive(self.filename, &stage, async {
@@ -88,16 +92,105 @@ impl<'a> HuggingFaceFile<'a> {
             .map_err(Into::into)
     }
 
-    fn path(self) -> PathBuf {
-        Store::root()
+    fn path(self) -> anyhow::Result<PathBuf> {
+        let repository = self.repository.replace(['/', '\\'], "--");
+        let repository = validate_relative_path("repository", &repository)?;
+        let revision = validate_relative_path("revision", self.revision)?;
+        let filename = validate_relative_path("filename", self.filename)?;
+        Ok(Store::root()
             .join("hugging-face")
             .join(match self.kind {
                 RepositoryKind::Model => "models",
                 RepositoryKind::Dataset => "datasets",
             })
-            .join(self.repository.replace(['/', '\\'], "--"))
+            .join(repository)
             .join("snapshots")
-            .join(self.revision)
-            .join(self.filename)
+            .join(revision)
+            .join(filename))
+    }
+}
+
+fn validate_relative_path(field: &str, value: &str) -> anyhow::Result<PathBuf> {
+    anyhow::ensure!(!value.is_empty(), "Hugging Face {field} must not be empty");
+    anyhow::ensure!(
+        !value.contains('\0'),
+        "Hugging Face {field} must not contain NUL bytes"
+    );
+    // Reject Windows drive-letter prefixes even when running on non-Windows hosts.
+    if value.as_bytes().get(1) == Some(&b':') && value.as_bytes()[0].is_ascii_alphabetic() {
+        anyhow::bail!("Hugging Face {field} must not contain a drive prefix: {value:?}");
+    }
+    let normalized = value.replace('\\', "/");
+    for path in [Path::new(value), Path::new(&normalized)] {
+        for component in path.components() {
+            match component {
+                Component::Normal(_) => {}
+                Component::CurDir
+                | Component::ParentDir
+                | Component::RootDir
+                | Component::Prefix(_) => {
+                    anyhow::bail!(
+                        "Hugging Face {field} contains disallowed path component: {value:?}"
+                    );
+                }
+            }
+        }
+    }
+    let mut clean = PathBuf::new();
+    for component in Path::new(&normalized).components() {
+        if let Component::Normal(part) = component {
+            clean.push(part);
+        }
+    }
+    anyhow::ensure!(
+        !clean.as_os_str().is_empty(),
+        "Hugging Face {field} must contain at least one path component"
+    );
+    Ok(clean)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn accepts_valid_relative_revision_and_filename() {
+        let file = HuggingFaceFile::pinned("owner/model", "abc123", "weights/model.safetensors");
+        let path = file.path().unwrap();
+        assert!(
+            path.ends_with(
+                Path::new("hugging-face")
+                    .join("models")
+                    .join("owner--model")
+                    .join("snapshots")
+                    .join("abc123")
+                    .join("weights")
+                    .join("model.safetensors")
+            )
+        );
+    }
+
+    #[test]
+    fn rejects_parent_and_absolute_components() {
+        for bad in [
+            "..",
+            "../secret",
+            "a/../../secret",
+            "..\\secret",
+            "/etc/passwd",
+            "\\Windows\\System32",
+            "C:\\Windows\\System32",
+            "C:relative",
+            ".",
+            "",
+        ] {
+            let bad_rev = HuggingFaceFile::pinned("owner/model", bad, "model.bin");
+            assert!(bad_rev.path().is_err(), "revision {bad:?} should fail");
+            assert!(!bad_rev.exists());
+
+            let bad_file = HuggingFaceFile::pinned("owner/model", "main", bad);
+            assert!(bad_file.path().is_err(), "filename {bad:?} should fail");
+            assert!(!bad_file.exists());
+        }
     }
 }

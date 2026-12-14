@@ -25,6 +25,9 @@ pub fn otsu_adaptive_threshold(
         return Err(Error::Invalid("Otsu tiles are smaller than 16 pixels"));
     }
     let (width, height) = (image.width() as usize, image.height() as usize);
+    if width == 0 || height == 0 {
+        return Err(Error::Invalid("the image is empty"));
+    }
     let columns = (width / tile_width as usize).max(1);
     let rows = (height / tile_height as usize).max(1);
     let smooth_x = (smooth_x as usize).min((columns - 1) / 2);

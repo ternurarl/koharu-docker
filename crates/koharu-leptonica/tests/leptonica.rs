@@ -113,3 +113,32 @@ fn color_segmentation_matches_leptonica() {
         (vec![[60, 126, 160], [205, 192, 83]], 0x1160_1f72_e4e2_c3da)
     );
 }
+
+#[test]
+fn empty_images_do_not_panic() {
+    let empty_rgb = image::RgbImage::new(0, 0);
+    assert!(color_segment(&empty_rgb, 50, 8, 1, 4).is_err());
+
+    let zero_height_rgb = image::RgbImage::new(16, 0);
+    assert!(color_segment(&zero_height_rgb, 50, 8, 1, 4).is_err());
+
+    let empty_gray = GrayImage::new(0, 0);
+    assert!(otsu_adaptive_threshold(&empty_gray, 16, 16, 0, 0, 0.1).is_err());
+    assert!(sauvola_binarize(&empty_gray, 2, 0.34).is_err());
+    assert!(find_skew(&empty_gray).is_err());
+    assert_eq!(
+        find_skew_sweep_and_search(&empty_gray, 1, 1, 5.0, 1.0, 0.1).unwrap(),
+        None
+    );
+    assert_eq!(find_stroke_width(&empty_gray, 0.15), None);
+}
+
+#[test]
+fn color_segmentation_handles_large_image_without_channel_sum_overflow() {
+    // 3000 * 2850 = 8,550,000 pixels > i32::MAX / 255 (8,421,504),
+    // which previously overflowed 32-bit channel sums on white pixels.
+    let large = image::RgbImage::from_pixel(3000, 2850, image::Rgb([255, 255, 255]));
+    let segments = color_segment(&large, 50, 4, 1, 4).unwrap().unwrap();
+    assert_eq!(segments.colors, vec![[255, 255, 255]]);
+    assert_eq!(segments.indices.dimensions(), (3000, 2850));
+}
