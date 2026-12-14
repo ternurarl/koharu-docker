@@ -80,21 +80,22 @@ pub(crate) fn snippet(text: &str) -> String {
     output
 }
 
-pub(crate) fn output_schema(expected: usize) -> Value {
+/// Claude structured output and OpenAI strict mode reject JSON Schema keywords
+/// that constrain array or number sizes: `minItems`, `maxItems`, `minimum`,
+/// and `maximum` are not part of the supported subset. The cardinality
+/// requirement stays in the prompt, and `translations` tolerates the model
+/// returning fewer or extra segments.
+pub(crate) fn output_schema() -> Value {
     json!({
         "type": "object",
         "properties": {
             "translations": {
                 "type": "array",
-                "minItems": expected,
-                "maxItems": expected,
                 "items": {
                     "type": "object",
                     "properties": {
                         "id": {
                             "type": "integer",
-                            "minimum": 0,
-                            "maximum": expected.saturating_sub(1),
                             "description": "The ID copied from the corresponding input segment."
                         },
                         "text": {
@@ -342,13 +343,21 @@ mod tests {
     }
 
     #[test]
-    fn schema_requires_the_expected_number_of_id_text_pairs() {
-        let schema = output_schema(3);
+    fn schema_avoids_keywords_rejected_by_strict_structured_output() {
+        let schema = output_schema();
         let translations = &schema["properties"]["translations"];
-        assert_eq!(translations["minItems"], 3);
-        assert_eq!(translations["maxItems"], 3);
-        assert_eq!(translations["items"]["properties"]["id"]["minimum"], 0);
-        assert_eq!(translations["items"]["properties"]["id"]["maximum"], 2);
+        assert!(translations.get("minItems").is_none());
+        assert!(translations.get("maxItems").is_none());
+        assert!(
+            translations["items"]["properties"]["id"]
+                .get("minimum")
+                .is_none()
+        );
+        assert!(
+            translations["items"]["properties"]["id"]
+                .get("maximum")
+                .is_none()
+        );
         assert_eq!(translations["items"]["additionalProperties"], false);
         assert_eq!(schema["additionalProperties"], false);
     }

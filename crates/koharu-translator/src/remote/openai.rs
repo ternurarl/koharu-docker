@@ -44,11 +44,7 @@ pub(super) async fn models(client: &Client) -> Result<Vec<Model>> {
 }
 
 fn supports_translation(id: &str) -> bool {
-    let base = id
-        .strip_prefix("ft:")
-        .and_then(|id| id.split(':').next())
-        .unwrap_or(id)
-        .to_ascii_lowercase();
+    let base = base_model_id(id).to_ascii_lowercase();
     let supported_family = base.starts_with("gpt-5")
         || base.starts_with("gpt-4.1")
         || base.starts_with("gpt-4o")
@@ -68,6 +64,14 @@ fn supports_translation(id: &str) -> bool {
     .iter()
     .any(|marker| base.contains(marker));
     supported_family && !incompatible
+}
+
+/// Fine-tuned model IDs are `ft:<base>:<organization>:<name>:<id>`; the chat
+/// contract and the reasoning ladder both belong to the base model.
+fn base_model_id(id: &str) -> &str {
+    id.strip_prefix("ft:")
+        .and_then(|id| id.split(':').next())
+        .unwrap_or(id)
 }
 
 pub(super) async fn translate(
@@ -107,13 +111,13 @@ pub(super) async fn translate(
         max_completion_tokens: generation.max_tokens,
         frequency_penalty: generation.frequency_penalty,
         presence_penalty: generation.presence_penalty,
-        reasoning_effort: reasoning_effort(generation.reasoning),
+        reasoning_effort: reasoning_effort(model, generation.reasoning),
         response_format: ResponseFormat {
             kind: "json_schema",
             json_schema: JsonSchema {
                 name: "manga_translation",
                 strict: true,
-                schema: prompt::output_schema(request.segments.len()),
+                schema: prompt::output_schema(),
             },
         },
     };
@@ -136,14 +140,20 @@ pub(super) async fn translate(
     Ok(prompt::translations("openai", &text, &request.segments)?)
 }
 
-/// Thinking is off unless the caller asked for it. An omitted field hands the
-/// choice to the endpoint, which thinks by default on reasoning-capable models.
-fn reasoning_effort(reasoning: Option<bool>) -> &'static str {
-    if reasoning.unwrap_or(false) {
+/// OpenAI accepts `reasoning_effort` only on reasoning-capable models. GPT-4o
+/// and GPT-4.1 reject the field outright, and the o-series reject `"none"`;
+/// `"low"` is the lowest effort every reasoning family accepts.
+fn reasoning_effort(model: &str, reasoning: Option<bool>) -> Option<&'static str> {
+    let base = base_model_id(model).to_ascii_lowercase();
+    let reasoning_model = (base.starts_with("gpt-5") && !base.contains("-chat"))
+        || ["o1", "o3", "o4"]
+            .iter()
+            .any(|family| base == *family || base.starts_with(&format!("{family}-")));
+    reasoning_model.then_some(if reasoning.unwrap_or(false) {
         "medium"
     } else {
-        "none"
-    }
+        "low"
+    })
 }
 
 #[derive(Serialize)]
@@ -160,7 +170,8 @@ struct ChatRequest<'a> {
     frequency_penalty: Option<f32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     presence_penalty: Option<f32>,
-    reasoning_effort: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reasoning_effort: Option<&'static str>,
     response_format: ResponseFormat,
 }
 
@@ -262,13 +273,13 @@ mod tests {
             max_completion_tokens: Some(1024),
             frequency_penalty: None,
             presence_penalty: None,
-            reasoning_effort: "none",
+            reasoning_effort: Some("low"),
             response_format: ResponseFormat {
                 kind: "json_schema",
                 json_schema: JsonSchema {
                     name: "manga_translation",
                     strict: true,
-                    schema: prompt::output_schema(2),
+                    schema: prompt::output_schema(),
                 },
             },
         };
@@ -276,10 +287,64 @@ mod tests {
 
         assert_eq!(value["max_completion_tokens"], 1024);
         assert!(value.get("max_tokens").is_none());
-        assert_eq!(value["reasoning_effort"], "none");
-        assert_eq!(reasoning_effort(None), "none");
-        assert_eq!(reasoning_effort(Some(true)), "medium");
+        assert_eq!(value["reasoning_effort"], "low");
         assert_eq!(value["response_format"]["type"], "json_schema");
         assert_eq!(value["response_format"]["json_schema"]["strict"], true);
+    }
+
+    #[test]
+    fn omits_reasoning_effort_for_non_reasoning_models() {
+        assert_eq!(reasoning_effort("gpt-4o", None), None);
+        assert_eq!(reasoning_effort("gpt-4o-mini", Some(true)), None);
+        assert_eq!(reasoning_effort("gpt-4.1-mini", Some(true)), None);
+        assert_eq!(
+            reasoning_effort("ft:gpt-4o-mini:org:name:id", Some(true)),
+            None
+        );
+
+        let body = ChatRequest {
+            model: "gpt-4o",
+            messages: [
+                Message {
+                    role: "system",
+                    content: MessageContent::Text("system".to_owned()),
+                },
+                Message {
+                    role: "user",
+                    content: MessageContent::Text("user".to_owned()),
+                },
+            ],
+            temperature: None,
+            top_p: None,
+            max_completion_tokens: None,
+            frequency_penalty: None,
+            presence_penalty: None,
+            reasoning_effort: reasoning_effort("gpt-4o", None),
+            response_format: ResponseFormat {
+                kind: "json_schema",
+                json_schema: JsonSchema {
+                    name: "manga_translation",
+                    strict: true,
+                    schema: prompt::output_schema(),
+                },
+            },
+        };
+        let value = serde_json::to_value(body).unwrap();
+        assert!(value.get("reasoning_effort").is_none());
+    }
+
+    #[test]
+    fn reasoning_models_receive_a_supported_effort() {
+        for model in [
+            "o3",
+            "o3-mini",
+            "o4-mini",
+            "gpt-5.6-luna",
+            "ft:o3-mini:org:name:id",
+        ] {
+            assert_eq!(reasoning_effort(model, Some(true)), Some("medium"));
+            assert_eq!(reasoning_effort(model, None), Some("low"));
+        }
+        assert_eq!(reasoning_effort("o3", Some(false)), Some("low"));
     }
 }

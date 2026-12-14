@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use url::Url;
 
 use super::send_json;
-use crate::{Model, Provider, Result, TranslationRequest};
+use crate::{Language, Model, Provider, Result, TranslationRequest};
 
 const URL: &str = "https://translation.googleapis.com/language/translate/v2";
 
@@ -43,8 +43,8 @@ pub(super) async fn translate(
         "google-cloud-translation",
         client.post(url).json(&Request {
             q: &request.segments,
-            target: request.target_language.tag(),
-            source: request.source_language.map(|language| language.tag()),
+            target: language_code(request.target_language),
+            source: request.source_language.map(language_code),
             format: "text",
         }),
     )
@@ -80,4 +80,50 @@ struct Data {
 struct Translation {
     #[serde(rename = "translatedText")]
     translated_text: String,
+}
+
+/// Cloud Translation v2 accepts ISO-639-1 codes. It distinguishes Chinese by
+/// the `zh-CN`/`zh-TW` region tags, while regional tags such as `ja-JP` are not
+/// part of the v2 language list. Cantonese has no two-letter ISO-639-1 code and
+/// keeps `yue`.
+fn language_code(language: Language) -> &'static str {
+    match language {
+        Language::ChineseSimplified => "zh-CN",
+        Language::ChineseTraditional => "zh-TW",
+        Language::Filipino => "tl",
+        other => other
+            .tag()
+            .split_once('-')
+            .map_or_else(|| other.tag(), |(code, _)| code),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sends_iso_639_1_codes_and_keeps_chinese_variants() {
+        assert_eq!(language_code(Language::English), "en");
+        assert_eq!(language_code(Language::Japanese), "ja");
+        assert_eq!(language_code(Language::BrazilianPortuguese), "pt");
+        assert_eq!(language_code(Language::Portuguese), "pt");
+        assert_eq!(language_code(Language::ChineseSimplified), "zh-CN");
+        assert_eq!(language_code(Language::ChineseTraditional), "zh-TW");
+        assert_eq!(language_code(Language::Filipino), "tl");
+        assert_eq!(language_code(Language::Cantonese), "yue");
+    }
+
+    #[test]
+    fn serializes_the_translation_request_with_short_codes() {
+        let body = Request {
+            q: &["hello".to_owned()],
+            target: language_code(Language::Japanese),
+            source: Some(language_code(Language::English)),
+            format: "text",
+        };
+        let value = serde_json::to_value(body).unwrap();
+        assert_eq!(value["target"], "ja");
+        assert_eq!(value["source"], "en");
+    }
 }
