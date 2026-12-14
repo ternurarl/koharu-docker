@@ -4,7 +4,7 @@
 //!
 //! ```no_run
 //! # use serde::{Deserialize, Serialize};
-//! #[derive(Default, Deserialize, Serialize)]
+//! #[derive(Clone, Default, Deserialize, Serialize)]
 //! struct PipelineConfig { translator: String }
 //! # fn main() -> anyhow::Result<()> {
 //! let pipeline = koharu_config::load::<PipelineConfig>("pipeline")?;
@@ -29,10 +29,19 @@ use anyhow::{Context, Result, anyhow};
 use atomicwrites::{AtomicFile, OverwriteBehavior};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
+use serde_json::{Map, Value};
 use tokio::sync::watch;
 
 const CONFIG_DIRECTORY: &str = ".koharu";
 const CONFIG_FILE: &str = "config.toml";
+
+/// Document key of the inline table that stands for a cleared option.
+///
+/// TOML has no null, so an explicitly cleared `Option` would otherwise be
+/// indistinguishable from a key the user never wrote, and loading would restore
+/// the key's non-`None` default. Saving writes this key where a default would
+/// otherwise come back; loading turns it back into a null before merging.
+const CLEARED: &str = "__koharu_cleared";
 
 static MANAGER: OnceLock<Result<Arc<Manager>, String>> = OnceLock::new();
 
@@ -110,23 +119,6 @@ impl<T> Config<T> {
         Ok(ConfigRead { revision, value })
     }
 
-    /// Borrow the live configuration value for mutation.
-    ///
-    /// Mutations are immediately visible after the guard is dropped. Call
-    /// `Config::save` or `ConfigWrite::save` when they must also be durable.
-    pub fn write(&self) -> Result<ConfigWrite<'_, T>> {
-        let value = self
-            .state
-            .value
-            .write()
-            .map_err(|_| anyhow!("configuration write lock is poisoned"))?;
-        Ok(ConfigWrite {
-            config: self,
-            value: Some(value),
-            dirty: false,
-        })
-    }
-
     #[must_use]
     pub fn revision(&self) -> ConfigRevision {
         ConfigRevision(self.state.revision.load(Ordering::Acquire))
@@ -137,6 +129,31 @@ impl<T> Config<T> {
     #[must_use]
     pub fn subscribe(&self) -> watch::Receiver<ConfigRevision> {
         self.state.changes.subscribe()
+    }
+}
+
+impl<T> Config<T>
+where
+    T: Clone,
+{
+    /// Borrow the live configuration value for mutation.
+    ///
+    /// Mutations are immediately visible after the guard is dropped. Call
+    /// `Config::save` or `ConfigWrite::save` when they must also be durable; a
+    /// failed `ConfigWrite::save` restores the value this call observed.
+    pub fn write(&self) -> Result<ConfigWrite<'_, T>> {
+        let value = self
+            .state
+            .value
+            .write()
+            .map_err(|_| anyhow!("configuration write lock is poisoned"))?;
+        let snapshot = value.clone();
+        Ok(ConfigWrite {
+            config: self,
+            value: Some(value),
+            snapshot,
+            dirty: false,
+        })
     }
 }
 
@@ -151,7 +168,7 @@ where
 
 impl<T> Config<T>
 where
-    T: Serialize,
+    T: Default + Serialize,
 {
     /// Persist the latest complete value while preventing concurrent mutation.
     pub fn save(&self) -> Result<()> {
@@ -184,21 +201,41 @@ impl<T> Deref for ConfigRead<'_, T> {
 pub struct ConfigWrite<'a, T> {
     config: &'a Config<T>,
     value: Option<RwLockWriteGuard<'a, T>>,
+    /// The value this write started from, restored when saving fails.
+    snapshot: T,
     dirty: bool,
 }
 
 impl<T> ConfigWrite<'_, T>
 where
-    T: Serialize,
+    T: Clone + Default + Serialize,
 {
     /// Persist this exact write-locked value and then release the guard.
-    pub fn save(self) -> Result<()> {
-        self.config.manager.save(
-            &self.config.target,
-            self.value
-                .as_deref()
-                .expect("configuration guard is present"),
-        )
+    ///
+    /// A failed write restores the value and leaves the revision alone, so this
+    /// process and a subprocess that reloads the file keep reading the same
+    /// configuration.
+    pub fn save(mut self) -> Result<()> {
+        if let Err(error) = self.config.manager.save(&self.config.target, self.value()) {
+            self.restore();
+            return Err(error);
+        }
+        self.publish();
+        Ok(())
+    }
+
+    fn value(&self) -> &T {
+        self.value
+            .as_deref()
+            .expect("configuration guard is present")
+    }
+
+    fn restore(&mut self) {
+        *self
+            .value
+            .as_deref_mut()
+            .expect("configuration guard is present") = self.snapshot.clone();
+        self.dirty = false;
     }
 }
 
@@ -223,23 +260,28 @@ impl<T> DerefMut for ConfigWrite<'_, T> {
 
 impl<T> Drop for ConfigWrite<'_, T> {
     fn drop(&mut self) {
-        if !self.dirty {
-            return;
-        }
-
-        let revision = self.state_revision();
-        self.config.state.changes.send_replace(revision);
+        self.publish();
     }
 }
 
 impl<T> ConfigWrite<'_, T> {
-    fn state_revision(&self) -> ConfigRevision {
+    /// Publishes the revision of a dirty write, so subscribers re-read it.
+    ///
+    /// A write that changed nothing keeps the revision, and a write that failed
+    /// to save is no longer dirty when it is dropped.
+    fn publish(&mut self) {
+        if !self.dirty {
+            return;
+        }
+        self.dirty = false;
+
         let previous = self.config.state.revision.fetch_add(1, Ordering::AcqRel);
-        ConfigRevision(
+        let revision = ConfigRevision(
             previous
                 .checked_add(1)
                 .expect("configuration revision overflow"),
-        )
+        );
+        self.config.state.changes.send_replace(revision);
     }
 }
 
@@ -340,7 +382,7 @@ impl Manager {
     #[tracing::instrument(skip_all)]
     fn save<T>(&self, target: &Target, value: &T) -> Result<()>
     where
-        T: Serialize + ?Sized,
+        T: Default + Serialize,
     {
         let Some(path) = self.path.as_deref() else {
             return Ok(());
@@ -350,19 +392,29 @@ impl Manager {
             .lock()
             .map_err(|_| anyhow!("configuration save lock is poisoned"))?;
         let mut document = load_document(path)?;
-        let update = toml::Value::try_from(value).context("failed to serialize configuration")?;
+        let mut update =
+            serde_json::to_value(value).context("failed to serialize configuration")?;
+        let defaults = serde_json::to_value(T::default())
+            .context("failed to serialize configuration defaults")?;
+        encode_cleared(&mut update, Some(&defaults));
 
         match target {
             Target::Root => {
                 let update = update
-                    .as_table()
+                    .as_object()
                     .context("root configuration must serialize as a table")?;
+                let document = document
+                    .as_object_mut()
+                    .context("configuration file must contain a table")?;
                 for (key, value) in update {
                     document.insert(key.clone(), value.clone());
                 }
             }
             Target::Section(section) => {
-                document.insert(section.clone(), update);
+                document
+                    .as_object_mut()
+                    .context("configuration file must contain a table")?
+                    .insert(section.clone(), update);
             }
         }
 
@@ -413,19 +465,19 @@ fn load_value<T>(path: &Path, target: &Target) -> Result<T>
 where
     T: Default + DeserializeOwned + Serialize,
 {
-    let mut value = toml::Value::try_from(T::default())
-        .context("failed to serialize configuration defaults")?;
+    let mut value =
+        serde_json::to_value(T::default()).context("failed to serialize configuration defaults")?;
     let document = load_document(path)?;
 
     let update = match target {
-        Target::Root => Some(toml::Value::Table(document)),
+        Target::Root => Some(document),
         Target::Section(section) => document.get(section).cloned(),
     };
     if let Some(update) = update {
         merge(&mut value, update);
     }
 
-    value.try_into().with_context(|| match target {
+    serde_json::from_value(value).with_context(|| match target {
         Target::Root => format!("failed to deserialize `{}`", path.display()),
         Target::Section(section) => format!(
             "failed to deserialize section `{section}` from `{}`",
@@ -434,16 +486,10 @@ where
     })
 }
 
-fn merge(base: &mut toml::Value, update: toml::Value) {
+fn merge(base: &mut Value, update: Value) {
     match (base, update) {
-        (toml::Value::Table(base), toml::Value::Table(update)) => {
-            let changes_tag = ["provider", "model"].into_iter().find_map(|tag| {
-                match (base.get(tag), update.get(tag)) {
-                    (Some(base), Some(update)) => Some(base != update),
-                    _ => None,
-                }
-            }) == Some(true);
-            if changes_tag {
+        (Value::Object(base), Value::Object(update)) => {
+            if replaces_profile(base, &update) {
                 *base = update;
                 return;
             }
@@ -460,28 +506,126 @@ fn merge(base: &mut toml::Value, update: toml::Value) {
     }
 }
 
-fn load_document(path: &Path) -> Result<toml::Table> {
+/// Whether `update` selects a profile other than the one `base` holds.
+///
+/// `provider` and `model` name the profile their sibling keys belong to, so a
+/// changed tag replaces the siblings instead of merging them. Only a string tag
+/// selects a profile: `[pipeline.translation]` also has a `model` key, whose
+/// value is the selected model's own table, and treating any difference there
+/// as a profile change would replace that table wholesale and discard the
+/// sibling `generation` and `target_language` defaults.
+fn replaces_profile(base: &Map<String, Value>, update: &Map<String, Value>) -> bool {
+    ["provider", "model"]
+        .into_iter()
+        .find_map(|tag| match (base.get(tag), update.get(tag)) {
+            (Some(Value::String(base)), Some(Value::String(update))) => Some(base != update),
+            _ => None,
+        })
+        == Some(true)
+}
+
+fn load_document(path: &Path) -> Result<Value> {
     if !path.exists() {
-        return Ok(toml::Table::new());
+        return Ok(Value::Object(Map::new()));
     }
 
     let content =
         fs::read_to_string(path).with_context(|| format!("failed to read `{}`", path.display()))?;
-    toml::from_str(&content).with_context(|| format!("failed to parse `{}`", path.display()))
+    let document: toml::Table = toml::from_str(&content)
+        .with_context(|| format!("failed to parse `{}`", path.display()))?;
+    let mut document = serde_json::to_value(toml::Value::Table(document))
+        .context("failed to decode the configuration document")?;
+    decode_cleared(&mut document);
+    Ok(document)
 }
 
-fn write_document(path: &Path, document: &toml::Table) -> Result<()> {
+fn write_document(path: &Path, document: &Value) -> Result<()> {
     let parent = path
         .parent()
         .context("configuration path has no parent directory")?;
     fs::create_dir_all(parent)
         .with_context(|| format!("failed to create `{}`", parent.display()))?;
 
+    // Sections this write does not replace come back from `load_document` with
+    // their markers already turned into nulls, so every remaining null is
+    // written back as the marker it was.
+    let mut document = document.clone();
+    encode_cleared_values(&mut document);
+    let document = toml::Value::try_from(document).context("failed to encode configuration")?;
+    let document = document
+        .as_table()
+        .context("configuration document must serialize as a table")?;
     let content = toml::to_string_pretty(document).context("failed to encode configuration")?;
     AtomicFile::new(path, OverwriteBehavior::AllowOverwrite)
         .write(|file| file.write_all(content.as_bytes()))
         .map_err(atomic_write_error)
         .with_context(|| format!("failed to write `{}`", path.display()))
+}
+
+/// Turns a cleared-option marker back into the null it stands for.
+fn decode_cleared(value: &mut Value) {
+    let cleared = matches!(
+        value,
+        Value::Object(table)
+            if table.len() == 1 && matches!(table.get(CLEARED), Some(Value::Bool(true)))
+    );
+    if cleared {
+        *value = Value::Null;
+        return;
+    }
+
+    match value {
+        Value::Object(table) => table.values_mut().for_each(decode_cleared),
+        Value::Array(items) => items.iter_mut().for_each(decode_cleared),
+        _ => {}
+    }
+}
+
+/// Writes an explicit `None` as a cleared-option marker.
+///
+/// `default` is the serialized default for the same position. A null whose
+/// default is also null is dropped instead: an absent key already loads as
+/// `None`, so a marker there would only make the file harder to read.
+fn encode_cleared(value: &mut Value, default: Option<&Value>) {
+    match value {
+        Value::Object(table) => {
+            let mut marked = Vec::new();
+            table.retain(|key, child| {
+                let default = default.and_then(|default| default.get(key));
+                if !child.is_null() {
+                    encode_cleared(child, default);
+                } else if default.is_some_and(|default| !default.is_null()) {
+                    marked.push(key.clone());
+                } else {
+                    return false;
+                }
+                true
+            });
+            for key in marked {
+                table.insert(key, cleared_marker());
+            }
+        }
+        Value::Array(items) => {
+            for (index, child) in items.iter_mut().enumerate() {
+                encode_cleared(child, default.and_then(|default| default.get(index)));
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Writes every null as a cleared-option marker, without consulting defaults.
+fn encode_cleared_values(value: &mut Value) {
+    match value {
+        Value::Null => *value = cleared_marker(),
+        Value::Object(table) => table.values_mut().for_each(encode_cleared_values),
+        Value::Array(items) => items.iter_mut().for_each(encode_cleared_values),
+        _ => {}
+    }
+}
+
+fn cleared_marker() -> Value {
+    Value::Object(Map::from_iter([(CLEARED.to_owned(), Value::Bool(true))]))
 }
 
 fn atomic_write_error(error: atomicwrites::Error<io::Error>) -> io::Error {
@@ -528,6 +672,72 @@ mod tests {
     #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
     struct PluginConfig {
         enabled: bool,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(default)]
+    struct ClientConfig {
+        base_url: Option<String>,
+        generation: Generation,
+    }
+
+    impl Default for ClientConfig {
+        fn default() -> Self {
+            Self {
+                base_url: Some("http://localhost:11434/v1".to_owned()),
+                generation: Generation::default(),
+            }
+        }
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(default)]
+    struct Generation {
+        reasoning: Option<bool>,
+        max_tokens: Option<u32>,
+    }
+
+    impl Default for Generation {
+        fn default() -> Self {
+            Self {
+                reasoning: Some(false),
+                max_tokens: None,
+            }
+        }
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(default)]
+    struct TranslationSection {
+        model: ModelConfig,
+        generation: Generation,
+        target_language: String,
+    }
+
+    impl Default for TranslationSection {
+        fn default() -> Self {
+            Self {
+                model: ModelConfig::default(),
+                generation: Generation::default(),
+                target_language: "en".to_owned(),
+            }
+        }
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(default)]
+    struct ModelConfig {
+        provider: String,
+        model: String,
+    }
+
+    impl Default for ModelConfig {
+        fn default() -> Self {
+            Self {
+                provider: "local".to_owned(),
+                model: "local-default".to_owned(),
+            }
+        }
     }
 
     fn test_manager() -> (tempfile::TempDir, Arc<Manager>) {
@@ -664,21 +874,15 @@ mod tests {
 
     #[test]
     fn changing_a_provider_tag_replaces_its_configuration() {
-        let mut base: toml::Value = toml::from_str(
-            r#"
-                provider = "local"
-                model = "lfm2.5-1.2b-instruct"
-                gpu_layers = 99
-            "#,
-        )
-        .unwrap();
-        let update = toml::from_str(
-            r#"
-                provider = "openai"
-                model = "gpt-4.1-mini"
-            "#,
-        )
-        .unwrap();
+        let mut base: Value = serde_json::json!({
+            "provider": "local",
+            "model": "lfm2.5-1.2b-instruct",
+            "gpu_layers": 99,
+        });
+        let update: Value = serde_json::json!({
+            "provider": "openai",
+            "model": "gpt-4.1-mini",
+        });
 
         merge(&mut base, update);
 
@@ -689,26 +893,156 @@ mod tests {
 
     #[test]
     fn changing_a_model_within_a_provider_preserves_defaults() {
-        let mut base: toml::Value = toml::from_str(
-            r#"
-                provider = "openai"
-                model = "gpt-4.1-mini"
-                temperature = 0.5
-            "#,
-        )
-        .unwrap();
-        let update = toml::from_str(
-            r#"
-                provider = "openai"
-                model = "gpt-5"
-            "#,
-        )
-        .unwrap();
+        let mut base: Value = serde_json::json!({
+            "provider": "openai",
+            "model": "gpt-4.1-mini",
+            "temperature": 0.5,
+        });
+        let update: Value = serde_json::json!({
+            "provider": "openai",
+            "model": "gpt-5",
+        });
 
         merge(&mut base, update);
 
         assert_eq!(base["model"].as_str(), Some("gpt-5"));
-        assert_eq!(base["temperature"].as_float(), Some(0.5));
+        assert_eq!(base["temperature"].as_f64(), Some(0.5));
+    }
+
+    #[test]
+    fn a_nested_model_override_keeps_its_sibling_defaults() {
+        let (directory, manager) = test_manager();
+        fs::write(
+            directory.path().join(CONFIG_FILE),
+            "[translation.model]\nprovider = \"openai\"\nmodel = \"gpt-5\"\n",
+        )
+        .unwrap();
+
+        let config = manager
+            .load::<TranslationSection>(Target::Section("translation".into()))
+            .unwrap();
+
+        assert_eq!(
+            *config.read().unwrap(),
+            TranslationSection {
+                model: ModelConfig {
+                    provider: "openai".to_owned(),
+                    model: "gpt-5".to_owned(),
+                },
+                ..TranslationSection::default()
+            }
+        );
+    }
+
+    #[test]
+    fn cleared_options_survive_a_reload() {
+        let (directory, manager) = test_manager();
+        let path = directory.path().join(CONFIG_FILE);
+        let config = manager
+            .load::<ClientConfig>(Target::Section("client".into()))
+            .unwrap();
+        {
+            let mut value = config.write().unwrap();
+            value.base_url = None;
+            value.generation.reasoning = None;
+            value.save().unwrap();
+        }
+
+        let document = fs::read_to_string(&path).unwrap();
+        assert!(document.contains(CLEARED));
+        assert!(!document.contains("max_tokens"));
+
+        let reloaded = Manager::new(path.clone())
+            .load::<ClientConfig>(Target::Section("client".into()))
+            .unwrap();
+        assert_eq!(
+            *reloaded.read().unwrap(),
+            ClientConfig {
+                base_url: None,
+                generation: Generation {
+                    reasoning: None,
+                    max_tokens: None,
+                },
+            }
+        );
+    }
+
+    #[test]
+    fn saving_another_section_keeps_a_cleared_option() {
+        let (directory, manager) = test_manager();
+        let path = directory.path().join(CONFIG_FILE);
+        let client = manager
+            .load::<ClientConfig>(Target::Section("client".into()))
+            .unwrap();
+        {
+            let mut value = client.write().unwrap();
+            value.base_url = None;
+            value.save().unwrap();
+        }
+
+        let plugin = manager
+            .load::<PluginConfig>(Target::Section("plugin".into()))
+            .unwrap();
+        plugin.write().unwrap().enabled = true;
+        plugin.save().unwrap();
+
+        let reloaded = Manager::new(path.clone())
+            .load::<ClientConfig>(Target::Section("client".into()))
+            .unwrap();
+        assert_eq!(reloaded.read().unwrap().base_url, None);
+        let document = fs::read_to_string(&path).unwrap();
+        assert!(document.contains("[plugin]"));
+    }
+
+    #[test]
+    fn an_absent_option_keeps_its_default() {
+        let (directory, manager) = test_manager();
+        fs::write(directory.path().join(CONFIG_FILE), "[client]\n").unwrap();
+
+        let config = manager
+            .load::<ClientConfig>(Target::Section("client".into()))
+            .unwrap();
+
+        assert_eq!(
+            *config.read().unwrap(),
+            ClientConfig::default(),
+            "a file that never wrote an option must not clear it"
+        );
+    }
+
+    #[test]
+    fn a_failed_save_restores_the_value_and_its_revision() {
+        let (directory, manager) = test_manager();
+        let path = directory.path().join(CONFIG_FILE);
+        let config = manager
+            .load::<HttpConfig>(Target::Section("http".into()))
+            .unwrap();
+        {
+            let mut value = config.write().unwrap();
+            value.read_timeout = 600;
+            value.save().unwrap();
+        }
+        let revision = config.revision();
+        let changes = config.subscribe();
+
+        // A directory where the file belongs makes every write fail without
+        // depending on file permissions.
+        fs::remove_file(&path).unwrap();
+        fs::create_dir(&path).unwrap();
+
+        {
+            let mut value = config.write().unwrap();
+            value.connect_timeout = 1;
+            value.read_timeout = 1;
+            assert!(value.save().is_err());
+        }
+
+        let value = config.read().unwrap();
+        assert_eq!(value.connect_timeout, 20);
+        assert_eq!(value.read_timeout, 600);
+        drop(value);
+        assert_eq!(config.revision(), revision);
+        assert_eq!(*changes.borrow(), revision);
     }
 
     #[test]
