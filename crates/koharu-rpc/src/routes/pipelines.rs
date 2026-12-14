@@ -81,7 +81,7 @@ async fn start_pipeline(
 
     let app_c = app.clone();
     let op_id_c = operation_id.clone();
-    tokio::spawn(async move {
+    let task = tokio::spawn(async move {
         let progress = Arc::new(Mutex::new((0_usize, 0_usize)));
         let progress_app = app_c.clone();
         let progress_id = op_id_c.clone();
@@ -162,8 +162,7 @@ async fn start_pipeline(
         let release = app_c
             .pipeline
             .execute_in_subprocess(snapshot, request, &mut committer)
-            .await
-            .map_err(anyhow::Error::from);
+            .await;
         // The task subprocess reports what it released so the caller can check
         // the release order survived the process boundary.
         if let Ok(release) = &release {
@@ -200,6 +199,8 @@ async fn start_pipeline(
                 error,
             }));
     });
+    // A stop signal waits for this task and kills the subprocess it owns.
+    app.track_task(task);
 
     Ok(Json(StartPipelineResponse { operation_id }))
 }

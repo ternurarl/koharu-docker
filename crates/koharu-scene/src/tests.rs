@@ -2,6 +2,7 @@ use std::{collections::BTreeMap, sync::Arc};
 
 use revision::revisioned;
 
+use crate::patch::Observation;
 use crate::*;
 
 const EVOLVING_COMPONENT_KIND: &str = "dev.koharu.test.evolving";
@@ -1556,5 +1557,277 @@ async fn user_promotion_protects_generated_entity_and_relation_lifecycle() {
     assert!(matches!(
         rerun.remove_entity(entity, RemovePolicy::Cascade),
         Err(Error::Authorship(_))
+    ));
+}
+
+/// A page that already carries relations keeps the epoch it was saved with,
+/// so a task that copies the scene and edits that page does not conflict with
+/// a change it made itself.
+#[tokio::test]
+async fn a_copied_scene_restores_the_epochs_its_pages_were_saved_with() {
+    let mut session = Session::memory().await.unwrap();
+    let mut ids = None;
+    let create = session
+        .snapshot()
+        .patch(|edit| {
+            let page = edit.add_page(page(), At::End)?;
+            let content = edit.add_text_content(page, At::End)?;
+            edit.add_text_layer(
+                page,
+                At::End,
+                content,
+                &TextLayout {
+                    origin: Origin::User,
+                    kind: TextLayoutKind::Paragraph,
+                    angle_degrees: None,
+                },
+            )?;
+            ids = Some((page, content));
+            Ok(())
+        })
+        .unwrap();
+    let base = session.commit(create).await.unwrap().snapshot;
+    let (page, content) = ids.unwrap();
+    // A relation added by a later commit bumps the page epoch past what a
+    // replay of the same scene produces, which is what a copy has to restore.
+    let later = base
+        .patch(|edit| {
+            edit.add_analysis_region::<TextRegion>(
+                page,
+                At::End,
+                &Geometry::rectangle(0.0, 0.0, 10.0, 10.0),
+                None,
+            )
+            .map(|_| ())
+        })
+        .unwrap();
+    let base = session.commit(later).await.unwrap().snapshot;
+    assert!(base.state.pages[&page].epoch > 3);
+
+    let directory = tempfile::tempdir().unwrap();
+    let mut blobs = Vec::new();
+    for id in base.blob_ids() {
+        blobs.push((id, base.read_blob(id).await.unwrap()));
+    }
+    let copied = Session::from_checkpoint(directory.path(), &base.checkpoint().unwrap(), blobs)
+        .await
+        .unwrap()
+        .snapshot();
+    assert_eq!(
+        copied.state.pages[&page].epoch,
+        base.state.pages[&page].epoch
+    );
+    assert_eq!(copied.state.page_order_epoch, base.state.page_order_epoch);
+
+    // The parent rebuilds what the copy produced against its own scene. The
+    // observation was taken on the copy and only matches when the copy
+    // restored the epoch the page was saved with.
+    let observed = copied
+        .patch(|edit| {
+            edit.observe_subtree(page)?;
+            edit.set(content, &source("from the copy"))
+        })
+        .unwrap();
+    let mut transfer = observed.to_transfer("ocr", page);
+    transfer.project = base.state.document;
+    transfer.base = base.revision();
+    assert!(Patch::from_transfer(&base, transfer).is_ok());
+}
+
+/// An observation records the epoch of the base snapshot, never the epoch the
+/// same edit produced by writing to the page first.
+#[tokio::test]
+async fn writing_to_a_page_before_observing_it_keeps_the_base_epoch() {
+    let mut session = Session::memory().await.unwrap();
+    let mut ids = None;
+    let create = session
+        .snapshot()
+        .patch(|edit| {
+            let page = edit.add_page(page(), At::End)?;
+            let content = edit.add_text_content(page, At::End)?;
+            ids = Some((page, content));
+            Ok(())
+        })
+        .unwrap();
+    let base = session.commit(create).await.unwrap().snapshot;
+    let (page, content) = ids.unwrap();
+
+    let patch = base
+        .patch(|edit| {
+            edit.set(content, &source("written first"))?;
+            edit.observe_subtree(page)
+        })
+        .unwrap();
+    let observed = patch
+        .observations
+        .iter()
+        .find_map(|observation| match observation {
+            Observation::Page { page: id, epoch } if *id == page => Some(*epoch),
+            _ => None,
+        });
+    assert_eq!(observed, Some(Some(base.state.pages[&page].epoch)));
+}
+
+/// Storage only accepts a patch whose attachments the state references, so a
+/// failed asset write must not leave its bytes behind.
+#[tokio::test]
+async fn a_rejected_asset_write_leaves_no_attachment() {
+    let mut session = Session::memory().await.unwrap();
+    let mut ids = None;
+    let create = session
+        .snapshot()
+        .patch(|edit| {
+            let page = edit.add_page(page(), At::End)?;
+            let content = edit.add_text_content(page, At::End)?;
+            ids = Some((page, content));
+            Ok(())
+        })
+        .unwrap();
+    let base = session.commit(create).await.unwrap().snapshot;
+    let (page, content) = ids.unwrap();
+
+    let mut edit = base.edit();
+    // The media type has no slash, so encoding the asset collection fails
+    // after the bytes have been hashed.
+    assert!(
+        edit.set_asset(
+            page,
+            &AssetRole::new("source").unwrap(),
+            AssetInput::new(
+                Arc::<[u8]>::from(&b"orphan"[..]),
+                "image",
+                AssetMetadata {
+                    width: None,
+                    height: None,
+                    attributes: BTreeMap::new(),
+                },
+            ),
+        )
+        .is_err()
+    );
+    edit.set(content, &source("after a rejected asset"))
+        .unwrap();
+    let patch = edit.finish().unwrap();
+    assert!(patch.attachments.is_empty());
+    session.commit(patch).await.unwrap();
+}
+
+/// The whole tree is checked where the patch is built, so an operation that
+/// would publish a scene the schema forbids fails before storage sees it.
+#[tokio::test]
+async fn schema_violations_are_rejected_before_the_patch_is_committed() {
+    let mut session = Session::memory().await.unwrap();
+    let mut ids = None;
+    let create = session
+        .snapshot()
+        .patch(|edit| {
+            let page = edit.add_page(page(), At::End)?;
+            let content = edit.add_text_content(page, At::End)?;
+            let layer = edit.add_text_layer(
+                page,
+                At::End,
+                content,
+                &TextLayout {
+                    origin: Origin::User,
+                    kind: TextLayoutKind::Paragraph,
+                    angle_degrees: None,
+                },
+            )?;
+            ids = Some((page, content, layer));
+            Ok(())
+        })
+        .unwrap();
+    let base = session.commit(create).await.unwrap().snapshot;
+    let (page, content, layer) = ids.unwrap();
+    let group = base
+        .children(page)
+        .unwrap()
+        .find(|id| base.component::<TextGroup>(*id).unwrap().is_some())
+        .unwrap();
+
+    // A group cannot own an asset.
+    let rejected = base.patch(|edit| {
+        edit.set_asset(
+            group,
+            &AssetRole::new("source").unwrap(),
+            AssetInput::new(
+                Arc::<[u8]>::from(&b"group asset"[..]),
+                "image/test",
+                AssetMetadata {
+                    width: None,
+                    height: None,
+                    attributes: BTreeMap::new(),
+                },
+            ),
+        )
+    });
+    assert!(matches!(rejected, Err(Error::Invalid(_))));
+
+    // A child of the text group has to be a text layer.
+    let rejected = base.patch(|edit| {
+        edit.add_entity(group, At::End)?;
+        Ok(())
+    });
+    assert!(matches!(rejected, Err(Error::Invalid(_))));
+
+    // A translation needs the source text of its content entity.
+    let rejected = base.patch(|edit| {
+        edit.set(
+            content,
+            &Translation {
+                text: Authored::user("translated".to_owned()),
+                language: Some(LanguageTag::new("en").unwrap()),
+            },
+        )
+    });
+    assert!(matches!(rejected, Err(Error::Invalid(_))));
+
+    // Removing the text layer alone is valid: it takes its relation with it.
+    let accepted = base
+        .patch(|edit| edit.remove_entity(layer, RemovePolicy::Cascade))
+        .unwrap();
+    session.commit(accepted).await.unwrap();
+}
+
+/// An undo that would restore a tree the schema forbids is refused instead of
+/// leaving a project that can no longer be opened.
+#[tokio::test]
+async fn undo_refuses_a_state_the_schema_forbids() {
+    let mut session = Session::memory().await.unwrap();
+    let mut content = None;
+    let create = session
+        .snapshot()
+        .patch(|edit| {
+            let page = edit.add_page(page(), At::End)?;
+            content = Some(edit.add_text_content(page, At::End)?);
+            Ok(())
+        })
+        .unwrap();
+    let base = session.commit(create).await.unwrap().snapshot;
+
+    let source_text = base
+        .patch(|edit| edit.set(content.unwrap(), &source("original")))
+        .unwrap();
+    let source_revision = session.commit(source_text).await.unwrap().revision;
+
+    let base = session.snapshot();
+    let translation = base
+        .patch(|edit| {
+            edit.set(
+                content.unwrap(),
+                &Translation {
+                    text: Authored::user("translated".to_owned()),
+                    language: Some(LanguageTag::new("en").unwrap()),
+                },
+            )
+        })
+        .unwrap();
+    session.commit(translation).await.unwrap();
+
+    // Undoing the write that created the source text leaves the translation
+    // without one.
+    assert!(matches!(
+        session.undo(source_revision).await,
+        Err(Error::Invalid(_))
     ));
 }

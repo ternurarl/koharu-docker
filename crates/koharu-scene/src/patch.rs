@@ -422,6 +422,11 @@ impl Patch {
         attachments: Vec<(BlobId, bytes::Bytes)>,
         label: Option<Arc<str>>,
     ) -> Result<Self> {
+        // A patch is the only way a state reaches storage, so the tree it
+        // carries is validated here. Every path that builds one, a finished
+        // edit, a rebase, a transfer from a task subprocess, and an undo,
+        // then refuses to publish a project that would no longer reopen.
+        state.validate()?;
         let identity = PatchIdentity {
             project: base.state.document,
             base: base.state.revision,

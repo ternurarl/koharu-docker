@@ -63,6 +63,12 @@ impl EventBus {
     }
 }
 
+impl Default for EventBus {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 /// How long a staged credential may sit unused before it is dropped.
 ///
 /// This is a backstop for a caller that sent a key and then never started a
@@ -77,18 +83,10 @@ const STAGED_SECRET_TTL: Duration = Duration::from_secs(10 * 60);
 /// lifetime. `staged_at` records when the newest key arrived, so a task that
 /// has just finished can drop the generation it was given without touching keys
 /// a later caller has already staged for its own task.
+#[derive(Default)]
 pub struct StagedSecrets {
     secrets: ProviderSecrets,
     staged_at: Option<Instant>,
-}
-
-impl Default for StagedSecrets {
-    fn default() -> Self {
-        Self {
-            secrets: ProviderSecrets::default(),
-            staged_at: None,
-        }
-    }
 }
 
 impl StagedSecrets {
@@ -136,6 +134,15 @@ impl StagedSecrets {
     }
 }
 
+/// How long the server waits for open connections to finish after a stop
+/// signal. `docker stop` waits ten seconds before it sends SIGKILL, so this
+/// plus [`TASK_STOP_TIMEOUT`] stays under that budget.
+pub const DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// How long a running pipeline task gets to finish after the stop signal
+/// before its subprocess is killed.
+pub const TASK_STOP_TIMEOUT: Duration = Duration::from_secs(3);
+
 /// Server-wide state shared behind an Arc.
 pub struct App {
     pub version: String,
@@ -150,6 +157,12 @@ pub struct App {
     pub secrets: Mutex<StagedSecrets>,
     pub bus: EventBus,
     pub data_dir: PathBuf,
+    /// Flips to `true` when the server stops accepting connections, so open
+    /// `/events` streams end instead of holding the graceful drain open.
+    pub shutdown: tokio::sync::watch::Sender<bool>,
+    /// The pipeline tasks started through `POST /pipelines`, so a stop can
+    /// wait for them and kill the subprocesses they still own.
+    pub tasks: Mutex<Vec<tokio::task::JoinHandle<()>>>,
 }
 
 impl App {
@@ -159,6 +172,7 @@ impl App {
         let pipeline = koharu_pipeline::Pipeline::load(device.clone())?;
         let renderer = koharu_renderer::Renderer::new()?;
         let library = ProjectLibrary::new(data_dir.join("projects"))?;
+        let (shutdown, _) = tokio::sync::watch::channel(false);
         Ok(Arc::new(Self {
             version: env!("CARGO_PKG_VERSION").to_owned(),
             device,
@@ -171,7 +185,55 @@ impl App {
             secrets: Mutex::new(StagedSecrets::default()),
             bus: EventBus::new(),
             data_dir,
+            shutdown,
+            tasks: Mutex::new(Vec::new()),
         }))
+    }
+
+    /// A receiver that resolves once the server has begun shutting down.
+    pub fn shutdown_signal(&self) -> tokio::sync::watch::Receiver<bool> {
+        self.shutdown.subscribe()
+    }
+
+    /// Tells everything that waits on [`Self::shutdown_signal`] to finish.
+    pub fn begin_shutdown(&self) {
+        self.shutdown.send_replace(true);
+    }
+
+    /// Keeps a spawned pipeline task so [`Self::stop_tasks`] can reach it.
+    pub fn track_task(&self, task: tokio::task::JoinHandle<()>) {
+        let mut tasks = self.tasks.lock();
+        tasks.retain(|task| !task.is_finished());
+        tasks.push(task);
+    }
+
+    /// Stops every running pipeline task and reaps its subprocess.
+    ///
+    /// Each task is asked to stop first, which sends the stop byte to its
+    /// `pipeline-task` child so the child ends its run and reports. A task
+    /// that is still running after `grace` is aborted: dropping the task
+    /// future drops the `tokio::process::Child` it spawned, and that child was
+    /// started with `kill_on_drop`, so the subprocess dies with it.
+    pub async fn stop_tasks(&self, grace: Duration) {
+        for stop in self.cancels.lock().values() {
+            stop.stop();
+        }
+        let tasks = std::mem::take(&mut *self.tasks.lock());
+        let deadline = tokio::time::Instant::now() + grace;
+        while !tasks.iter().all(|task| task.is_finished()) {
+            if tokio::time::Instant::now() >= deadline {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        for task in &tasks {
+            task.abort();
+        }
+        // Awaiting an aborted task returns once its future has been dropped,
+        // which is the point where the child process has been killed.
+        for task in tasks {
+            let _ = task.await;
+        }
     }
 
     /// Human-readable accelerator label for /meta.

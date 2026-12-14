@@ -66,6 +66,11 @@ async fn run_headless(cli: Cli) {
         tracing::error!("headless server failed: {error:#}");
         std::process::exit(1);
     }
+    // `serve` has stopped the server and its subprocesses by now. Returning
+    // from here would drop the Tokio runtime, which waits for the blocking
+    // tasks it still runs; a stop has to finish inside the container's stop
+    // timeout, so the process ends here instead.
+    std::process::exit(0);
 }
 
 #[cfg(not(feature = "headless"))]

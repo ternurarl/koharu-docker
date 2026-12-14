@@ -159,3 +159,100 @@ async fn rejects_stale_saves() {
         Err(Error::RevisionConflict { .. })
     ));
 }
+
+/// Two callers that both find an empty directory must not both write slot A.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_creates_produce_one_project() {
+    let root = tempfile::tempdir().unwrap();
+    let mut created = 0;
+    let mut rejected = 0;
+    for _ in 0..8 {
+        let directory = root.path().join(format!("project-{created}{rejected}"));
+        let path = directory.clone();
+        let first = tokio::spawn(async move {
+            Session::create(&path, DocumentId::new(), Bytes::from_static(b"first")).await
+        });
+        let path = directory.clone();
+        let second = tokio::spawn(async move {
+            Session::create(&path, DocumentId::new(), Bytes::from_static(b"second")).await
+        });
+        let (first, second) = (first.await.unwrap(), second.await.unwrap());
+        match (&first, &second) {
+            (Ok(_), Ok(_)) => panic!("both creates wrote the same project"),
+            (Ok(_), Err(_)) | (Err(_), Ok(_)) => created += 1,
+            (Err(_), Err(_)) => rejected += 1,
+        }
+        drop((first, second));
+    }
+    assert!(created > 0, "no pair of creates produced a project");
+}
+
+/// A mapped blob outlives the session that read it, so it has to keep the
+/// project lock: the bytes point into the file the lock protects.
+#[tokio::test]
+async fn a_mapped_blob_keeps_the_project_lock() {
+    let root = tempfile::tempdir().unwrap();
+    let session = Session::create(root.path(), DocumentId::new(), Bytes::new())
+        .await
+        .unwrap();
+    let initial = session.load().await.unwrap();
+    let bytes = Bytes::from(vec![9; 512 * 1024]);
+    let id = BlobId::for_bytes(&bytes);
+    let proposed = initial
+        .update(
+            Revision::new(1),
+            Bytes::from_static(b"mapped"),
+            [id],
+            [(id, bytes.clone())],
+        )
+        .unwrap();
+    let saved = session.save(&proposed).await.unwrap();
+    let mapped = saved.blobs().get(id).await.unwrap();
+    assert_eq!(mapped.as_ref(), bytes.as_ref());
+
+    drop((saved, proposed, initial, session));
+    assert!(matches!(
+        Session::open(root.path()).await,
+        Err(Error::Locked)
+    ));
+    drop(mapped);
+    Session::open(root.path()).await.unwrap();
+}
+
+/// A cancelled save keeps writing on its own thread, so the project it
+/// publishes has to stay reopenable.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_cancelled_save_leaves_a_reopenable_project() {
+    let root = tempfile::tempdir().unwrap();
+    let session = Session::create(root.path(), DocumentId::new(), Bytes::new())
+        .await
+        .unwrap();
+    let initial = session.load().await.unwrap();
+    let bytes = Bytes::from(vec![3; 512 * 1024]);
+    let id = BlobId::for_bytes(&bytes);
+    let proposed = initial
+        .update(
+            Revision::new(1),
+            Bytes::from_static(b"cancelled"),
+            [id],
+            [(id, bytes)],
+        )
+        .unwrap();
+    let writer = session.clone();
+    let task = tokio::spawn(async move { writer.save(&proposed).await });
+    task.abort();
+    // The loaded state borrows the same store, so the file lock lives until
+    // every handle to the project is gone.
+    drop((initial, session));
+
+    let path = root.path().to_owned();
+    for _ in 0..100 {
+        if let Ok(reopened) = Session::open(&path).await {
+            let loaded = reopened.load().await.unwrap();
+            assert!(loaded.revision() <= Revision::new(1));
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    panic!("the project never became reopenable after a cancelled save");
+}

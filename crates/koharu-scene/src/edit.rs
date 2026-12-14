@@ -1,4 +1,4 @@
-use std::collections::{BTreeSet, HashSet};
+use std::collections::BTreeSet;
 
 use smallvec::SmallVec;
 
@@ -34,7 +34,6 @@ pub struct Edit {
     observations: BTreeSet<Observation>,
     operations: Vec<Operation>,
     attachments: Vec<(BlobId, bytes::Bytes)>,
-    validate_entities: HashSet<EntityId>,
     generation: Option<Generation>,
 }
 
@@ -46,18 +45,21 @@ impl Edit {
             observations: BTreeSet::new(),
             operations: Vec::new(),
             attachments: Vec::new(),
-            validate_entities: HashSet::new(),
             generation,
         }
     }
 
     /// Observes the page that owns this subtree. Page epochs include hierarchy,
     /// component, and incident-relation changes, making the check constant-time.
+    ///
+    /// The epoch is the one the base snapshot carries. Reading the working
+    /// state instead would record this edit's own writes to the page, and the
+    /// patch would then conflict with itself on the first rebase.
     pub fn observe_subtree(&mut self, root: EntityId) -> Result<()> {
         let page = self.state.page_for(root)?;
         self.observations.insert(Observation::Page {
             page,
-            epoch: self.state.pages.get(&page).map(|page| page.epoch),
+            epoch: self.base.state.pages.get(&page).map(|page| page.epoch),
         });
         Ok(())
     }
@@ -92,6 +94,10 @@ impl Edit {
     }
 
     pub fn add_entity(&mut self, parent: EntityId, at: At) -> Result<EntityId> {
+        self.atomic(|edit| edit.insert_entity(parent, at))
+    }
+
+    fn insert_entity(&mut self, parent: EntityId, at: At) -> Result<EntityId> {
         let page = self.state.page_for(parent)?;
         self.observe_children_write(parent)?;
         let siblings = self
@@ -185,8 +191,6 @@ impl Edit {
         self.observe_children_write(before_parent)?;
         self.observe_children_write(parent)?;
         self.state.move_entity(entity, parent, position)?;
-        self.validate_entities
-            .extend([entity, before_parent, parent]);
         self.operations.push(Operation::MoveEntity {
             id: entity,
             before_page: page,
@@ -200,6 +204,10 @@ impl Edit {
     }
 
     pub fn remove_entity(&mut self, entity: EntityId, policy: RemovePolicy) -> Result<()> {
+        self.atomic(|edit| edit.remove_subtree(entity, policy))
+    }
+
+    fn remove_subtree(&mut self, entity: EntityId, policy: RemovePolicy) -> Result<()> {
         let page = self.state.page_for(entity)?;
         if entity != page
             && self
@@ -237,13 +245,6 @@ impl Edit {
             .collect::<BTreeSet<_>>();
         if policy != RemovePolicy::Cascade && !incident.is_empty() {
             return Err(Error::IncidentRelations(entity));
-        }
-        if policy == RemovePolicy::Cascade {
-            for id in &subtree {
-                self.validate_entities.remove(id);
-            }
-        } else {
-            self.validate_entities.remove(&entity);
         }
 
         match policy {
@@ -301,7 +302,6 @@ impl Edit {
             key::<T>()?,
             Some(self.encode_value(&value)?),
         )?;
-        self.validate_entities.insert(entity);
         Ok(())
     }
 
@@ -336,7 +336,6 @@ impl Edit {
         }
         self.validate_removal_authorship::<T>(ComponentOwner::Entity(entity))?;
         self.replace_component(ComponentOwner::Entity(entity), key::<T>()?, None)?;
-        self.validate_entities.insert(entity);
         Ok(())
     }
 
@@ -346,9 +345,12 @@ impl Edit {
         role: &AssetRole,
         value: AssetInput,
     ) -> Result<()> {
+        self.atomic(|edit| edit.write_asset(entity, role, value))
+    }
+
+    fn write_asset(&mut self, entity: EntityId, role: &AssetRole, value: AssetInput) -> Result<()> {
         let bytes = bytes::Bytes::from_owner(value.bytes);
         let blob = BlobId::for_bytes(&bytes);
-        self.attachments.push((blob, bytes));
         let owner = ComponentOwner::Entity(entity);
         let key = key::<Assets>()?;
         let previous = self.component(owner, &key)?;
@@ -373,8 +375,21 @@ impl Edit {
                 metadata: value.metadata,
             },
         );
-        let record = self.encode_value(&assets)?;
-        self.replace_component(owner, key, Some(record))
+        // The component has to see its blob while it is encoded, so the blob
+        // is named here without being attached yet.
+        let record = {
+            let record_exists = |id| self.state.contains_entity(id);
+            let blob_exists = |id| id == blob || self.blob_available(id);
+            encode(
+                &assets,
+                &ValidationContext::new(&record_exists, &blob_exists),
+            )?
+        };
+        self.replace_component(owner, key, Some(record))?;
+        // Storage rejects a patch that carries a blob no component references,
+        // so the bytes join the edit only once the component write succeeded.
+        self.attachments.push((blob, bytes));
+        Ok(())
     }
 
     pub fn remove_asset(&mut self, entity: EntityId, role: &AssetRole) -> Result<()> {
@@ -425,10 +440,7 @@ impl Edit {
             target,
         };
         let record_exists = |id| self.state.contains_entity(id);
-        let blob_exists = |id| {
-            self.attachments.iter().any(|(blob, _)| *blob == id)
-                || self.base.storage.blobs().contains(id)
-        };
+        let blob_exists = |id| self.blob_available(id);
         schema::validate_new_relation(
             &self.state,
             &value,
@@ -517,48 +529,16 @@ impl Edit {
     }
 
     pub fn finish(self) -> Result<Patch> {
-        for entity in &self.validate_entities {
-            schema::validate_entity(&self.state, *entity)?;
-        }
-        let relations = self
-            .validate_entities
-            .iter()
-            .flat_map(|entity| {
-                self.state
-                    .outgoing
-                    .get(entity)
-                    .into_iter()
-                    .chain(self.state.incoming.get(entity))
-                    .flat_map(|relations| relations.iter().copied())
-            })
-            .collect::<HashSet<_>>();
-        let record_exists = |id| self.state.contains_entity(id);
-        let blob_exists = |id| {
-            self.attachments.iter().any(|(blob, _)| *blob == id)
-                || self.base.storage.blobs().contains(id)
-        };
-        let context = ValidationContext::new(&record_exists, &blob_exists);
-        for relation in relations {
-            schema::validate_relation(
-                &self.state,
-                &self
-                    .state
-                    .relations
-                    .get(&relation)
-                    .ok_or(Error::RelationNotFound(relation))?
-                    .value,
-                &context,
-            )?;
-        }
-        let patch = Patch::new(
+        // The tree is validated where the patch is built, so every state that
+        // reaches storage has passed the whole schema.
+        Patch::new(
             &self.base,
             self.state,
             self.observations.into_iter().collect(),
             self.operations,
             self.attachments,
             None,
-        )?;
-        Ok(patch)
+        )
     }
 
     fn move_to_position(
@@ -742,16 +722,40 @@ impl Edit {
             marker,
             Some(self.encode_value(&TextGroup {})?),
         )?;
-        self.validate_entities.insert(group);
         Ok(group)
+    }
+
+    /// Runs `change` and restores the edit when it fails.
+    ///
+    /// A change that fails part way would otherwise leave the edit holding a
+    /// state, operations, and attachments no caller asked for, and an
+    /// attachment nothing references makes storage reject the finished patch.
+    fn atomic<T>(&mut self, change: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
+        let state = self.state.clone();
+        let operations = self.operations.len();
+        let attachments = self.attachments.len();
+        let observations = self.observations.clone();
+        match change(self) {
+            Ok(value) => Ok(value),
+            Err(error) => {
+                self.state = state;
+                self.operations.truncate(operations);
+                self.attachments.truncate(attachments);
+                self.observations = observations;
+                Err(error)
+            }
+        }
+    }
+
+    /// Whether `id` is already attached to this edit or stored in the project.
+    fn blob_available(&self, id: BlobId) -> bool {
+        self.attachments.iter().any(|(blob, _)| *blob == id)
+            || self.base.storage.blobs().contains(id)
     }
 
     fn encode_value<T: Component>(&self, value: &T) -> Result<ComponentRecord> {
         let record_exists = |id| self.state.contains_entity(id);
-        let blob_exists = |id| {
-            self.attachments.iter().any(|(blob, _)| *blob == id)
-                || self.base.storage.blobs().contains(id)
-        };
+        let blob_exists = |id| self.blob_available(id);
         encode(value, &ValidationContext::new(&record_exists, &blob_exists))
     }
 
