@@ -58,28 +58,34 @@ async fn get_current_llm(State(_app): State<AppState>) -> ApiResult<Json<LlmStat
     Ok(Json(current_state().await?))
 }
 
+pub(super) fn apply_current_llm(request: LlmLoadRequest) -> ApiResult<()> {
+    let config = PipelineConfig::load()?;
+    let mut value = config.write()?;
+    value.translation.model = request.model;
+    value.translation.instructions = request.instructions;
+    value.save()?;
+    Ok(())
+}
+
+pub(super) fn reset_current_llm() -> ApiResult<()> {
+    let config = PipelineConfig::load()?;
+    let mut value = config.write()?;
+    value.translation.model = ModelSelection::default();
+    value.translation.instructions = None;
+    value.save()?;
+    Ok(())
+}
+
 async fn put_current_llm(
     State(_app): State<AppState>,
-    Json(req): Json<LlmLoadRequest>,
+    Json(request): Json<LlmLoadRequest>,
 ) -> ApiResult<StatusCode> {
-    let config = PipelineConfig::load()?;
-    {
-        let mut value = config.write()?;
-        value.translation.model = req.model;
-        value.translation.instructions = req.instructions;
-        value.save()?;
-    }
+    apply_current_llm(request)?;
     Ok(StatusCode::NO_CONTENT)
 }
 
 async fn delete_current_llm(State(_app): State<AppState>) -> ApiResult<StatusCode> {
-    let config = PipelineConfig::load()?;
-    {
-        let mut value = config.write()?;
-        value.translation.model = ModelSelection::default();
-        value.translation.instructions = None;
-        value.save()?;
-    }
+    reset_current_llm()?;
     Ok(StatusCode::NO_CONTENT)
 }
 

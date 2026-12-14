@@ -36,3 +36,6 @@ tracing = { workspace = true }
 uuid = { workspace = true }
 webp = { workspace = true }
 zip = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }
