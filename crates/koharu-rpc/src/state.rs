@@ -7,10 +7,8 @@
 use std::{
     collections::HashMap,
     path::PathBuf,
-    sync::{
-        Arc,
-        atomic::{AtomicU64, Ordering},
-    },
+    sync::Arc,
+    time::{Duration, Instant},
 };
 
 use koharu_pipeline::StopToken;
@@ -18,9 +16,9 @@ use koharu_scene::EntityId;
 use koharu_translator::{Provider, ProviderSecrets};
 use parking_lot::Mutex;
 use serde::Serialize;
-use std::time::{Duration, Instant};
 
-use crate::project::{Project, ProjectLibrary};
+use crate::error::sanitize_external_summary;
+use crate::project::{Project, ProjectIdentity, ProjectLibrary};
 
 pub type AppState = Arc<App>;
 
@@ -37,7 +35,7 @@ pub struct SequencedEvent {
 #[derive(Clone)]
 pub struct EventBus {
     tx: tokio::sync::broadcast::Sender<SequencedEvent>,
-    seq: Arc<AtomicU64>,
+    seq: Arc<Mutex<u64>>,
 }
 
 impl EventBus {
@@ -45,21 +43,33 @@ impl EventBus {
         let (tx, _) = tokio::sync::broadcast::channel(256);
         Self {
             tx,
-            seq: Arc::new(AtomicU64::new(0)),
+            seq: Arc::new(Mutex::new(0)),
         }
     }
 
     pub fn subscribe(&self) -> tokio::sync::broadcast::Receiver<SequencedEvent> {
-        self.tx.subscribe()
+        self.subscribe_from_cursor().0
+    }
+
+    /// Subscribes and returns the sequence number that the snapshot represents.
+    ///
+    /// Number allocation and delivery share the lock, so every event sent after
+    /// this call has a sequence greater than the cursor and no earlier event can
+    /// be delivered to this receiver.
+    pub fn subscribe_from_cursor(&self) -> (tokio::sync::broadcast::Receiver<SequencedEvent>, u64) {
+        let seq = self.seq.lock();
+        let receiver = self.tx.subscribe();
+        (receiver, *seq)
     }
 
     pub fn publish(&self, event: AppEvent) {
-        let seq = self.seq.fetch_add(1, Ordering::AcqRel) + 1;
-        let _ = self.tx.send(SequencedEvent { seq, event });
+        let mut seq = self.seq.lock();
+        *seq += 1;
+        let _ = self.tx.send(SequencedEvent { seq: *seq, event });
     }
 
     pub fn latest_seq(&self) -> u64 {
-        self.seq.load(Ordering::Acquire)
+        *self.seq.lock()
     }
 }
 
@@ -76,61 +86,90 @@ impl Default for EventBus {
 /// the way a task's credentials are destroyed: those leave with the task.
 const STAGED_SECRET_TTL: Duration = Duration::from_secs(10 * 60);
 
+/// Generation of the staging area, captured under the lock by a translation
+/// task when it claims its credentials.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct SecretGeneration(u64);
+
+struct StagedEntry {
+    value: String,
+    staged_at: Instant,
+    generation: u64,
+}
+
 /// Credentials a caller staged with `PUT /api/v1/config/providers/{id}/secret`.
 ///
 /// Memory only: nothing here is written to disk and nothing here reaches the
-/// OS credential service. A task takes what is staged and holds it for its own
-/// lifetime. `staged_at` records when the newest key arrived, so a task that
-/// has just finished can drop the generation it was given without touching keys
-/// a later caller has already staged for its own task.
+/// OS credential service. Each provider records its own arrival time and
+/// generation, so one provider expiring never removes another and a late task
+/// cleanup cannot drop a key staged after that task started. A translation
+/// task takes what is staged and holds it for its own lifetime; any other task
+/// leaves the staging area untouched.
 #[derive(Default)]
 pub struct StagedSecrets {
-    secrets: ProviderSecrets,
-    staged_at: Option<Instant>,
+    entries: HashMap<Provider, StagedEntry>,
+    generation: u64,
 }
 
 impl StagedSecrets {
     pub fn insert(&mut self, provider: Provider, value: String) {
-        self.secrets.insert(provider, value);
-        self.staged_at = Some(Instant::now());
+        self.insert_at(provider, value, Instant::now());
+    }
+
+    fn insert_at(&mut self, provider: Provider, value: String, at: Instant) {
+        self.generation = self.generation.wrapping_add(1);
+        self.entries.insert(
+            provider,
+            StagedEntry {
+                value,
+                staged_at: at,
+                generation: self.generation,
+            },
+        );
     }
 
     pub fn remove(&mut self, provider: Provider) {
-        self.secrets.remove(provider);
+        self.entries.remove(&provider);
     }
 
-    /// Hands the staged credentials to a task and empties the staging area, so
-    /// the running task holds the only copy.
-    pub fn take(&mut self) -> ProviderSecrets {
-        self.staged_at = None;
-        std::mem::take(&mut self.secrets)
+    /// Hands the staged credentials to a translation task and empties the
+    /// staging area, returning the generation token the task must pass to
+    /// [`Self::forget_up_to`] when it ends.
+    pub fn claim(&mut self) -> (ProviderSecrets, SecretGeneration) {
+        let generation = SecretGeneration(self.generation);
+        let mut secrets = ProviderSecrets::default();
+        for (provider, entry) in std::mem::take(&mut self.entries) {
+            secrets.insert(provider, entry.value);
+        }
+        (secrets, generation)
     }
 
     /// A copy of what is staged, for callers that only need to read, such as
     /// the model catalog.
     pub fn staged(&self) -> ProviderSecrets {
-        self.secrets.clone()
-    }
-
-    /// Drops credentials staged at or before `cutoff`. A finishing task passes
-    /// the moment it started: everything staged since then belongs to a later
-    /// caller and stays.
-    pub fn forget_staged_at_or_before(&mut self, cutoff: Instant) {
-        if self.staged_at.is_some_and(|staged| staged <= cutoff) {
-            self.secrets = ProviderSecrets::default();
-            self.staged_at = None;
+        let mut secrets = ProviderSecrets::default();
+        for (provider, entry) in &self.entries {
+            secrets.insert(*provider, entry.value.clone());
         }
+        secrets
     }
 
-    /// Drops credentials that no task ever claimed.
+    /// Drops only credentials from generations at or before `generation`.
+    /// Credentials a later caller staged after the task started have a newer
+    /// generation and stay.
+    pub fn forget_up_to(&mut self, generation: SecretGeneration) {
+        self.entries
+            .retain(|_, entry| entry.generation > generation.0);
+    }
+
+    /// Drops credentials that no task ever claimed, independently per provider.
     pub fn expire(&mut self) {
-        if self
-            .staged_at
-            .is_some_and(|staged| staged.elapsed() > STAGED_SECRET_TTL)
-        {
-            self.secrets = ProviderSecrets::default();
-            self.staged_at = None;
-        }
+        self.expire_at(Instant::now());
+    }
+
+    fn expire_at(&mut self, now: Instant) {
+        self.entries
+            .retain(|_, entry| now.saturating_duration_since(entry.staged_at) <= STAGED_SECRET_TTL);
     }
 }
 
@@ -155,6 +194,8 @@ pub struct App {
     pub cancels: Mutex<HashMap<String, StopToken>>,
     /// Credentials waiting for the next task. See [`StagedSecrets`].
     pub secrets: Mutex<StagedSecrets>,
+    /// Projects that currently have a pipeline task running.
+    pub running: RunningPipelines,
     pub bus: EventBus,
     pub data_dir: PathBuf,
     /// Flips to `true` when the server stops accepting connections, so open
@@ -183,6 +224,7 @@ impl App {
             jobs: Mutex::new(HashMap::new()),
             cancels: Mutex::new(HashMap::new()),
             secrets: Mutex::new(StagedSecrets::default()),
+            running: RunningPipelines::default(),
             bus: EventBus::new(),
             data_dir,
             shutdown,
@@ -249,7 +291,15 @@ impl App {
     }
 
     pub fn jobs_snapshot(&self) -> Vec<JobSummary> {
-        self.jobs.lock().values().cloned().collect()
+        let mut jobs = self.jobs.lock();
+        prune_finished_jobs(&mut jobs, Instant::now());
+        jobs.values()
+            .cloned()
+            .map(|mut job| {
+                job.sanitize_external();
+                job
+            })
+            .collect()
     }
 }
 
@@ -272,15 +322,93 @@ pub struct JobSummary {
     pub completed: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub total: Option<usize>,
+    #[serde(skip)]
+    pub finished_at: Option<Instant>,
+}
+
+impl JobSummary {
+    /// Removes internal URLs and paths from any error before it leaves the
+    /// process through /operations or /events.
+    pub(crate) fn sanitize_external(&mut self) {
+        self.error = self.error.as_deref().map(sanitize_external_summary);
+    }
 }
 
 #[derive(Clone, Copy, Debug, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum JobStatus {
     Running,
+    Cancelling,
     Completed,
     Cancelled,
     Failed,
+}
+
+impl JobStatus {
+    pub fn is_finished(self) -> bool {
+        matches!(self, Self::Completed | Self::Cancelled | Self::Failed)
+    }
+}
+
+/// Finished job records kept for /operations history.
+pub const MAX_FINISHED_JOBS: usize = 50;
+/// How long a finished job record stays in /operations history.
+pub const FINISHED_JOB_TTL: Duration = Duration::from_secs(60 * 60);
+
+/// Drops finished jobs that are too old or beyond the history capacity.
+///
+/// Running and cancelling jobs are never pruned: their record has to survive
+/// until the subprocess exits and reports its final status.
+pub(crate) fn prune_finished_jobs(jobs: &mut HashMap<String, JobSummary>, now: Instant) {
+    jobs.retain(|_, job| {
+        !job.status.is_finished()
+            || job
+                .finished_at
+                .is_none_or(|finished| now.saturating_duration_since(finished) <= FINISHED_JOB_TTL)
+    });
+
+    let mut finished = jobs
+        .iter()
+        .filter(|(_, job)| job.status.is_finished())
+        .map(|(id, job)| (job.finished_at.unwrap_or(now), id.clone()))
+        .collect::<Vec<_>>();
+    if finished.len() <= MAX_FINISHED_JOBS {
+        return;
+    }
+    finished.sort_by(|left, right| left.0.cmp(&right.0).then_with(|| left.1.cmp(&right.1)));
+    let excess = finished.len() - MAX_FINISHED_JOBS;
+    for (_, id) in finished.into_iter().take(excess) {
+        jobs.remove(&id);
+    }
+}
+
+/// Coordinates at most one running pipeline task per open project identity.
+#[derive(Default)]
+pub struct RunningPipelines {
+    active: Mutex<HashMap<ProjectIdentity, String>>,
+}
+
+impl RunningPipelines {
+    /// Registers `operation_id` for `project`, or returns `false` when another
+    /// task already owns that project.
+    pub fn try_start(&self, project: ProjectIdentity, operation_id: &str) -> bool {
+        let mut active = self.active.lock();
+        if active.contains_key(&project) {
+            return false;
+        }
+        active.insert(project, operation_id.to_owned());
+        true
+    }
+
+    pub fn finish(&self, project: &ProjectIdentity, operation_id: &str) {
+        let mut active = self.active.lock();
+        if active
+            .get(project)
+            .is_some_and(|active_id| active_id == operation_id)
+        {
+            active.remove(project);
+        }
+    }
 }
 
 /// Events streamed over /events. The "event" field is the discriminator;
@@ -293,6 +421,25 @@ pub enum AppEvent {
     JobProgress(JobProgress),
     JobFinished(JobFinished),
     JobWarning(JobWarning),
+}
+
+impl AppEvent {
+    pub(crate) fn sanitize_external(&mut self) {
+        match self {
+            Self::Snapshot { jobs } => {
+                for job in jobs {
+                    job.sanitize_external();
+                }
+            }
+            Self::JobFinished(finished) => {
+                finished.error = finished.error.as_deref().map(sanitize_external_summary);
+            }
+            Self::JobWarning(warning) => {
+                warning.message = sanitize_external_summary(&warning.message);
+            }
+            Self::JobStarted { .. } | Self::JobProgress(_) => {}
+        }
+    }
 }
 
 #[derive(Clone, Serialize)]
@@ -326,4 +473,143 @@ pub struct JobFinished {
 pub struct JobWarning {
     pub id: String,
     pub message: String,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn staged_providers_expire_independently() {
+        let base = Instant::now();
+        let mut staged = StagedSecrets::default();
+        staged.insert_at(Provider::DeepSeek, "deepseek-key".to_owned(), base);
+        staged.insert_at(
+            Provider::OpenAiCompatible,
+            "compatible-key".to_owned(),
+            base + Duration::from_secs(60),
+        );
+
+        staged.expire_at(base + STAGED_SECRET_TTL + Duration::from_secs(1));
+
+        assert!(staged.staged().get(Provider::DeepSeek).is_none());
+        assert_eq!(
+            staged.staged().get(Provider::OpenAiCompatible),
+            Some("compatible-key")
+        );
+
+        staged
+            .expire_at(base + Duration::from_secs(60) + STAGED_SECRET_TTL + Duration::from_secs(1));
+        assert!(staged.staged().get(Provider::OpenAiCompatible).is_none());
+    }
+
+    #[test]
+    fn generation_cleanup_keeps_a_key_staged_in_the_same_instant() {
+        let at = Instant::now();
+        let mut staged = StagedSecrets::default();
+        staged.insert_at(Provider::DeepSeek, "first".to_owned(), at);
+        let (claimed, generation) = staged.claim();
+        assert_eq!(claimed.get(Provider::DeepSeek), Some("first"));
+
+        staged.insert_at(Provider::OpenAiCompatible, "second".to_owned(), at);
+        staged.forget_up_to(generation);
+
+        assert!(staged.staged().get(Provider::DeepSeek).is_none());
+        assert_eq!(
+            staged.staged().get(Provider::OpenAiCompatible),
+            Some("second")
+        );
+    }
+
+    #[test]
+    fn a_task_started_with_no_secrets_keeps_keys_staged_while_it_runs() {
+        let at = Instant::now();
+        let mut staged = StagedSecrets::default();
+        let (claimed, generation) = staged.claim();
+        assert!(claimed.get(Provider::DeepSeek).is_none());
+
+        staged.insert_at(Provider::DeepSeek, "later".to_owned(), at);
+        staged.forget_up_to(generation);
+
+        assert_eq!(staged.staged().get(Provider::DeepSeek), Some("later"));
+    }
+
+    #[test]
+    fn event_bus_publish_is_strictly_monotonic_across_threads() {
+        let bus = EventBus::new();
+        let receiver = bus.subscribe();
+        let threads = (0..4)
+            .map(|worker| {
+                let bus = bus.clone();
+                std::thread::spawn(move || {
+                    for index in 0..50 {
+                        bus.publish(AppEvent::JobWarning(JobWarning {
+                            id: format!("op-{worker}-{index}"),
+                            message: "warning".to_owned(),
+                        }));
+                    }
+                })
+            })
+            .collect::<Vec<_>>();
+        for thread in threads {
+            thread.join().unwrap();
+        }
+
+        let mut receiver = receiver;
+        let mut last = 0;
+        for _ in 0..200 {
+            let event = receiver.try_recv().expect("queued event");
+            assert!(event.seq > last, "{} after {last}", event.seq);
+            last = event.seq;
+        }
+        assert_eq!(last, 200);
+    }
+
+    #[test]
+    fn event_payloads_are_sanitized_at_the_external_boundary() {
+        let mut event = AppEvent::JobFinished(JobFinished {
+            id: "op-1".to_owned(),
+            status: JobStatus::Failed,
+            error: Some(
+                "request to https://api.example.invalid/v1 failed at /tmp/koharu/scratch"
+                    .to_owned(),
+            ),
+        });
+        event.sanitize_external();
+        let serialized = serde_json::to_string(&event).unwrap();
+        assert!(!serialized.contains("https://"), "{serialized}");
+        assert!(!serialized.contains("/tmp/koharu"), "{serialized}");
+
+        let mut warning = AppEvent::JobWarning(JobWarning {
+            id: "op-1".to_owned(),
+            message: "provider https://api.example.invalid/v1 returned /var/cache/file".to_owned(),
+        });
+        warning.sanitize_external();
+        let serialized = serde_json::to_string(&warning).unwrap();
+        assert!(!serialized.contains("https://"), "{serialized}");
+        assert!(!serialized.contains("/var/cache"), "{serialized}");
+    }
+
+    #[test]
+    fn subscribe_from_cursor_starts_after_previous_events() {
+        let bus = EventBus::new();
+        bus.publish(AppEvent::JobWarning(JobWarning {
+            id: "old-1".to_owned(),
+            message: "old".to_owned(),
+        }));
+        bus.publish(AppEvent::JobWarning(JobWarning {
+            id: "old-2".to_owned(),
+            message: "old".to_owned(),
+        }));
+
+        let (mut receiver, cursor) = bus.subscribe_from_cursor();
+        assert_eq!(cursor, 2);
+
+        bus.publish(AppEvent::JobWarning(JobWarning {
+            id: "new".to_owned(),
+            message: "new".to_owned(),
+        }));
+        let event = receiver.try_recv().expect("new event");
+        assert_eq!(event.seq, 3);
+    }
 }
