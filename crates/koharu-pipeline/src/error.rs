@@ -32,6 +32,16 @@ impl PipelineError {
             source: source.into(),
         }
     }
+
+    /// The message this error sends across a process boundary.
+    ///
+    /// The chain below the outermost context names internal endpoints, the
+    /// runtime package store, and local file paths, so it stays in the log of
+    /// the process that produced it. Callers that only need to report a failure
+    /// use this summary.
+    pub(crate) fn summary(&self) -> String {
+        self.to_string()
+    }
 }
 
 impl fmt::Display for PipelineError {
