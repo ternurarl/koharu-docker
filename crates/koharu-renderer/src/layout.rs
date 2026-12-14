@@ -3581,8 +3581,9 @@ mod tests {
                 .bounds(skrifa::GlyphId::new(punctuation.glyph_id))
                 .expect("punctuation glyph has no bounds");
 
-            let ink_center_x = punctuation.x_offset + (bounds.x_min + bounds.x_max) * 0.5;
-            let ink_center_y = -punctuation.y_offset - (bounds.y_min + bounds.y_max) * 0.5;
+            let (x_min, y_min, x_max, y_max) = glyph_ink_bounds(bounds, punctuation.rotate);
+            let ink_center_x = punctuation.x_offset + (x_min + x_max) * 0.5;
+            let ink_center_y = -punctuation.y_offset - (y_min + y_max) * 0.5;
             assert_approx_eq(ink_center_x, 0.0);
             assert_approx_eq(ink_center_y, -punctuation.y_advance * 0.5);
         }
