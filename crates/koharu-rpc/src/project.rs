@@ -6,7 +6,7 @@
 
 use std::path::PathBuf;
 
-use anyhow::{Context as _, Result, bail};
+use anyhow::{Context as _, Result};
 use koharu_scene::{
     AssetInput, AssetMetadata, AssetRole, At, Commit, EntityId, PageDraft, ProjectId, Revision,
     Session, Snapshot,
@@ -35,6 +35,22 @@ pub struct ProjectInfo {
     pub revision: Revision,
     pub active_page: Option<EntityId>,
     pub pages: Vec<PageSummary>,
+}
+
+/// Why a project lifecycle call did not produce a project.
+///
+/// The library names the outcome and knows nothing about HTTP; the transport
+/// maps each variant to its status code.
+#[derive(Debug)]
+pub enum ProjectError {
+    /// The name cannot be stored as a project name.
+    InvalidName { message: String },
+    /// No project of that name is stored.
+    NotFound { name: String },
+    /// A project of that name is already stored.
+    AlreadyExists { name: String },
+    /// The project storage could not be read, created, or removed.
+    Storage(anyhow::Error),
 }
 
 /// Managed project directory tree rooted at a configurable path.
@@ -73,27 +89,42 @@ impl ProjectLibrary {
         Ok(projects)
     }
 
-    pub async fn create(&self, name: &str) -> Result<Project> {
+    /// Creates a project and opens it. A name that is already taken is
+    /// reported as such instead of reaching the storage layer, which would
+    /// fail with a duplicate-state error for the same condition.
+    pub async fn create(&self, name: &str) -> Result<Project, ProjectError> {
         let (name, path) = self.resolve(name)?;
-        Project::create(name, path).await
+        if path
+            .try_exists()
+            .map_err(|error| ProjectError::Storage(error.into()))?
+        {
+            return Err(ProjectError::AlreadyExists { name });
+        }
+        Project::create(name, path)
+            .await
+            .map_err(ProjectError::Storage)
     }
 
-    pub async fn open(&self, name: &str) -> Result<Project> {
+    pub async fn open(&self, name: &str) -> Result<Project, ProjectError> {
         let (name, path) = self.resolve(name)?;
-        Project::open(name, path).await
-    }
-
-    pub fn delete(&self, name: &str) -> Result<()> {
-        let (_, path) = self.resolve(name)?;
         if !path.is_dir() {
-            bail!("project {name:?} does not exist");
+            return Err(ProjectError::NotFound { name });
+        }
+        Project::open(name, path).await.map_err(ProjectError::Storage)
+    }
+
+    pub fn delete(&self, name: &str) -> Result<(), ProjectError> {
+        let (name, path) = self.resolve(name)?;
+        if !path.is_dir() {
+            return Err(ProjectError::NotFound { name });
         }
         std::fs::remove_dir_all(&path)
             .with_context(|| format!("failed to delete {}", path.display()))
+            .map_err(ProjectError::Storage)
     }
 
-    fn resolve(&self, name: &str) -> Result<(String, PathBuf)> {
-        let name = validate_project_name(name)?;
+    fn resolve(&self, name: &str) -> Result<(String, PathBuf), ProjectError> {
+        let name = project_name(name)?;
         Ok((name.clone(), self.root.join(format!("{name}.khrproj"))))
     }
 }
@@ -218,17 +249,21 @@ pub async fn import_images(
     Ok(session.commit(patch).await?)
 }
 
-pub fn validate_project_name(name: &str) -> Result<String> {
+/// The name a project is stored under: validated and trimmed of the whitespace
+/// a caller may have wrapped around it.
+pub fn project_name(name: &str) -> Result<String, ProjectError> {
     let name = name.trim();
     if name.is_empty() {
-        bail!("project name cannot be empty");
+        return Err(invalid_name("project name cannot be empty"));
     }
     if name.ends_with(['.', ' '])
         || name
             .chars()
             .any(|character| character.is_control() || r#"<>:"/\|?*"#.contains(character))
     {
-        bail!("project name contains characters that cannot be used in a file name");
+        return Err(invalid_name(
+            "project name contains characters that cannot be used in a file name",
+        ));
     }
     let stem = name.split('.').next().unwrap_or(name).to_ascii_uppercase();
     if matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
@@ -239,9 +274,15 @@ pub fn validate_project_name(name: &str) -> Result<String> {
                 matches!(number, "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9")
             })
     {
-        bail!("project name is reserved by Windows");
+        return Err(invalid_name("project name is reserved by Windows"));
     }
     Ok(name.to_owned())
+}
+
+fn invalid_name(message: &str) -> ProjectError {
+    ProjectError::InvalidName {
+        message: message.to_owned(),
+    }
 }
 
 /// Resolve a page's source image bytes (for thumbnails / downloads).

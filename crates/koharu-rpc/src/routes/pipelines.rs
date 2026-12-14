@@ -9,10 +9,11 @@ use std::time::Instant;
 use anyhow::{Context as _, bail};
 use axum::{Json, Router, extract::State, routing::post};
 use koharu_pipeline::{
-    Committer, Operation, Progress, Request, RunStatus, Scope, Stage, StageOutput, StopToken,
+    Committer, InpaintingModel, OcrModel, Operation, PipelineConfig, Progress, Request, RunStatus,
+    Scope, Stage, StageOutput, StopToken,
 };
 use koharu_scene::Snapshot;
-use koharu_translator::ProviderSecrets;
+use koharu_translator::{Provider, ProviderSecrets};
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -41,6 +42,131 @@ pub struct StartPipelineResponse {
 
 pub fn router() -> Router<AppState> {
     Router::new().route("/pipelines", post(start_pipeline))
+}
+
+/// The stages an operation runs, in execution order.
+///
+/// `Operation::stages` is private to koharu-pipeline, so this repeats its
+/// mapping: `through` reaches the named stage through the stages that feed it,
+/// and `stages` keeps the canonical order whatever order the caller listed.
+fn operation_stages(operation: &Operation) -> Vec<Stage> {
+    match operation {
+        Operation::Full => Stage::ALL.to_vec(),
+        Operation::Through {
+            stage: Stage::Detection,
+        } => vec![Stage::Detection],
+        Operation::Through { stage: Stage::Ocr } => vec![Stage::Detection, Stage::Ocr],
+        Operation::Through {
+            stage: Stage::Translation,
+        } => vec![Stage::Detection, Stage::Ocr, Stage::Translation],
+        Operation::Through {
+            stage: Stage::Inpainting,
+        } => vec![Stage::Detection, Stage::Inpainting],
+        Operation::Only { stage } => vec![*stage],
+        Operation::Stages { stages } => Stage::ALL
+            .into_iter()
+            .filter(|stage| stages.contains(stage))
+            .collect(),
+    }
+}
+
+/// The optional native runtimes this process offers the task subprocess.
+///
+/// The boot path decides them: `--cpu` initializes Torch only, `--gpu` adds
+/// stable-diffusion.cpp, and neither flag adds llama.cpp as well. A task
+/// subprocess initializes exactly the same set, so a model whose runtime is
+/// missing here cannot run there either.
+#[derive(Clone, Copy, Debug)]
+struct NativeRuntimes {
+    llama: bool,
+    diffusion: bool,
+}
+
+impl NativeRuntimes {
+    fn current() -> Self {
+        match koharu_ml::runtime_init() {
+            Some(koharu_ml::RuntimeInit::Cpu) => Self {
+                llama: false,
+                diffusion: false,
+            },
+            Some(koharu_ml::RuntimeInit::Gpu) => Self {
+                llama: false,
+                diffusion: true,
+            },
+            Some(koharu_ml::RuntimeInit::Full) => Self {
+                llama: true,
+                diffusion: true,
+            },
+            // Nothing was initialized, so there is no runtime to compare a
+            // model against. The server initializes Torch before it builds
+            // AppState, so only a test reaches this arm.
+            None => Self {
+                llama: true,
+                diffusion: true,
+            },
+        }
+    }
+}
+
+/// Rejects a run this process cannot complete, before the request owns a job
+/// record, a concurrency slot, or the staged credentials.
+///
+/// The subprocess would otherwise discover each of these only after it started,
+/// sometimes after downloading a model: `--cpu` initializes neither llama.cpp
+/// nor stable-diffusion.cpp, and the entity scope names text entities that
+/// neither detection nor inpainting can act on.
+fn validate_run(
+    config: &PipelineConfig,
+    runtimes: NativeRuntimes,
+    operation: &Operation,
+    scope: &Scope,
+) -> ApiResult<()> {
+    let stages = operation_stages(operation);
+    if stages.is_empty() {
+        return Err(ApiError::bad_request(
+            "at least one pipeline stage must be selected",
+        ));
+    }
+    if matches!(scope, Scope::Entities(_))
+        && stages
+            .iter()
+            .any(|stage| matches!(stage, Stage::Detection | Stage::Inpainting))
+    {
+        return Err(ApiError::bad_request(
+            "detection and inpainting do not support entity-only scope",
+        ));
+    }
+    if !runtimes.llama {
+        if stages.contains(&Stage::Ocr) && matches!(config.ocr, OcrModel::PaddleOcrVl1_6) {
+            return Err(ApiError::bad_request(
+                "paddleocr-vl-1.6 needs the llama.cpp runtime, which this server did not \
+                 initialize; select manga-ocr, baberu-ocr, or hayai-ocr, or start the server \
+                 without --cpu or --gpu",
+            ));
+        }
+        if stages.contains(&Stage::Translation)
+            && config.translation.model.provider == Provider::Local
+        {
+            return Err(ApiError::bad_request(
+                "local translation needs the llama.cpp runtime, which this server did not \
+                 initialize; select a remote provider, or start the server without --cpu or \
+                 --gpu",
+            ));
+        }
+    }
+    if !runtimes.diffusion
+        && stages.contains(&Stage::Inpainting)
+        && matches!(
+            config.inpainting,
+            InpaintingModel::Flux2Klein(_) | InpaintingModel::RoremMixed(_)
+        )
+    {
+        return Err(ApiError::bad_request(
+            "flux2-klein and rorem-mixed need the stable-diffusion.cpp runtime, which --cpu \
+             does not initialize; select lama or aot-inpainting",
+        ));
+    }
+    Ok(())
 }
 
 /// Whether running `operation` executes the translation stage.
@@ -107,6 +233,16 @@ async fn start_pipeline(
     State(app): State<AppState>,
     Json(req): Json<StartPipelineRequest>,
 ) -> ApiResult<Json<StartPipelineResponse>> {
+    // A run this process cannot complete is refused here: the caller learns it
+    // from the response instead of from a job that fails after a download, and
+    // a rejected request never takes the project slot or claims the staged
+    // credentials.
+    {
+        let config = PipelineConfig::load()?;
+        let config = (*config.read()?).clone();
+        validate_run(&config, NativeRuntimes::current(), &req.operation, &req.scope)?;
+    }
+
     let (snapshot, project_identity) = {
         let guard = app.project.lock().await;
         let project = guard
@@ -299,11 +435,250 @@ async fn start_pipeline(
 #[cfg(test)]
 mod tests {
     use koharu_pipeline::Operation;
+    use koharu_scene::EntityId;
     use koharu_translator::Provider;
 
     use super::*;
     use crate::project::ProjectLibrary;
     use crate::state::RunningPipelines;
+
+    const CPU: NativeRuntimes = NativeRuntimes {
+        llama: false,
+        diffusion: false,
+    };
+    const GPU: NativeRuntimes = NativeRuntimes {
+        llama: false,
+        diffusion: true,
+    };
+    const FULL: NativeRuntimes = NativeRuntimes {
+        llama: true,
+        diffusion: true,
+    };
+
+    /// A configuration whose every selected model runs on Torch alone, so a CPU
+    /// server can complete any stage with it.
+    fn torch_only_config() -> PipelineConfig {
+        PipelineConfig {
+            ocr: OcrModel::HayaiOcr,
+            translation: koharu_pipeline::TranslationConfig {
+                model: koharu_translator::ModelSelection {
+                    provider: Provider::DeepSeek,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            ..PipelineConfig::default()
+        }
+    }
+
+    #[test]
+    fn a_cpu_server_rejects_paddleocr_vl_for_an_ocr_run() {
+        let paddle = PipelineConfig {
+            ocr: OcrModel::PaddleOcrVl1_6,
+            ..torch_only_config()
+        };
+        let error = validate_run(
+            &paddle,
+            CPU,
+            &Operation::Through { stage: Stage::Ocr },
+            &Scope::Project,
+        )
+        .unwrap_err();
+        assert_eq!(error.status, 400);
+        assert!(error.message.contains("paddleocr-vl-1.6"), "{error:?}");
+
+        // The model is only a dependency of the stages the run reaches.
+        assert!(
+            validate_run(
+                &paddle,
+                CPU,
+                &Operation::Only {
+                    stage: Stage::Detection
+                },
+                &Scope::Project,
+            )
+            .is_ok()
+        );
+        // The Torch OCR model is what --cpu documents as supported.
+        assert!(
+            validate_run(
+                &torch_only_config(),
+                CPU,
+                &Operation::Through { stage: Stage::Ocr },
+                &Scope::Project,
+            )
+            .is_ok()
+        );
+        // Full mode initialized llama.cpp, so the GGUF model is usable there.
+        assert!(validate_run(&paddle, FULL, &Operation::Full, &Scope::Project).is_ok());
+    }
+
+    #[test]
+    fn a_cpu_server_rejects_local_translation() {
+        let local = PipelineConfig {
+            ocr: OcrModel::HayaiOcr,
+            ..PipelineConfig::default()
+        };
+        assert_eq!(local.translation.model.provider, Provider::Local);
+        let error = validate_run(
+            &local,
+            CPU,
+            &Operation::Only {
+                stage: Stage::Translation,
+            },
+            &Scope::Project,
+        )
+        .unwrap_err();
+        assert_eq!(error.status, 400);
+        assert!(error.message.contains("local translation"), "{error:?}");
+
+        // A remote provider is a network wait and needs no local runtime.
+        assert!(
+            validate_run(
+                &torch_only_config(),
+                CPU,
+                &Operation::Only {
+                    stage: Stage::Translation
+                },
+                &Scope::Project,
+            )
+            .is_ok()
+        );
+    }
+
+    #[test]
+    fn a_cpu_server_rejects_diffusion_inpainting_and_keeps_lama() {
+        let flux = PipelineConfig {
+            inpainting: InpaintingModel::Flux2Klein(Default::default()),
+            ..torch_only_config()
+        };
+        let error = validate_run(
+            &flux,
+            CPU,
+            &Operation::Only {
+                stage: Stage::Inpainting,
+            },
+            &Scope::Project,
+        )
+        .unwrap_err();
+        assert_eq!(error.status, 400);
+        assert!(error.message.contains("stable-diffusion.cpp"), "{error:?}");
+
+        assert!(matches!(
+            torch_only_config().inpainting,
+            InpaintingModel::LaMa {}
+        ));
+        assert!(
+            validate_run(
+                &torch_only_config(),
+                CPU,
+                &Operation::Stages {
+                    stages: vec![Stage::Detection, Stage::Inpainting]
+                },
+                &Scope::Project,
+            )
+            .is_ok()
+        );
+        // --gpu initialized stable-diffusion.cpp but not llama.cpp.
+        assert!(
+            validate_run(
+                &flux,
+                GPU,
+                &Operation::Only {
+                    stage: Stage::Inpainting
+                },
+                &Scope::Project,
+            )
+            .is_ok()
+        );
+    }
+
+    #[test]
+    fn the_entity_scope_is_rejected_for_detection_and_inpainting() {
+        let config = torch_only_config();
+        let scope = Scope::Entities(vec![EntityId::new()]);
+        for operation in [
+            Operation::Full,
+            Operation::Through {
+                stage: Stage::Detection,
+            },
+            Operation::Only {
+                stage: Stage::Detection,
+            },
+            Operation::Only {
+                stage: Stage::Inpainting,
+            },
+            Operation::Stages {
+                stages: vec![Stage::Detection, Stage::Ocr],
+            },
+        ] {
+            let error = validate_run(&config, FULL, &operation, &scope).unwrap_err();
+            assert_eq!(error.status, 400, "{operation:?}");
+            assert!(error.message.contains("entity-only scope"), "{error:?}");
+        }
+
+        // The text stages act on the selected entities themselves.
+        for operation in [
+            Operation::Only {
+                stage: Stage::Ocr,
+            },
+            Operation::Only {
+                stage: Stage::Translation,
+            },
+        ] {
+            assert!(
+                validate_run(&config, FULL, &operation, &scope).is_ok(),
+                "{operation:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_stage_list_that_selects_no_stage_is_rejected() {
+        let error = validate_run(
+            &torch_only_config(),
+            CPU,
+            &Operation::Stages {
+                stages: Vec::new(),
+            },
+            &Scope::Project,
+        )
+        .unwrap_err();
+        assert_eq!(error.status, 400);
+    }
+
+    #[test]
+    fn every_operation_expands_to_the_stages_the_pipeline_runs() {
+        assert_eq!(operation_stages(&Operation::Full), Stage::ALL.to_vec());
+        assert_eq!(
+            operation_stages(&Operation::Through {
+                stage: Stage::Detection
+            }),
+            vec![Stage::Detection]
+        );
+        assert_eq!(
+            operation_stages(&Operation::Through { stage: Stage::Ocr }),
+            vec![Stage::Detection, Stage::Ocr]
+        );
+        assert_eq!(
+            operation_stages(&Operation::Through {
+                stage: Stage::Translation
+            }),
+            vec![Stage::Detection, Stage::Ocr, Stage::Translation]
+        );
+        assert_eq!(
+            operation_stages(&Operation::Through {
+                stage: Stage::Inpainting
+            }),
+            vec![Stage::Detection, Stage::Inpainting]
+        );
+        assert_eq!(
+            operation_stages(&Operation::Stages {
+                stages: vec![Stage::Inpainting, Stage::Detection]
+            }),
+            vec![Stage::Detection, Stage::Inpainting]
+        );
+    }
 
     #[test]
     fn only_operations_with_translation_require_staged_secrets() {

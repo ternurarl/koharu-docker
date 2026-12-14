@@ -65,6 +65,26 @@ impl From<anyhow::Error> for ApiError {
     }
 }
 
+/// Maps a project lifecycle outcome to the status the caller can act on: an
+/// unusable name is the caller's mistake, an unknown project is missing, and a
+/// name that is already taken is a conflict. Everything else stays a server
+/// failure.
+impl From<crate::project::ProjectError> for ApiError {
+    fn from(error: crate::project::ProjectError) -> Self {
+        use crate::project::ProjectError;
+        match error {
+            ProjectError::InvalidName { message } => Self::bad_request(message),
+            ProjectError::NotFound { name } => {
+                Self::not_found(format!("project {name:?} does not exist"))
+            }
+            ProjectError::AlreadyExists { name } => {
+                Self::conflict(format!("project {name:?} already exists"))
+            }
+            ProjectError::Storage(error) => Self::internal(error),
+        }
+    }
+}
+
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
         let status = StatusCode::from_u16(self.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
