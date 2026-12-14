@@ -40,15 +40,10 @@ impl Processor {
             "image dimensions must be non-zero"
         );
 
-        let original_mask = GrayImage::from_raw(
-            mask.width(),
-            mask.height(),
-            mask.as_raw()
-                .iter()
-                .map(|&value| u8::from(value >= 127))
-                .collect(),
-        )
-        .context("failed to binarize AOT compositing mask")?;
+        // The compositing mask and the network's mask come from the same
+        // threshold, so a pixel the network inpaints is exactly a pixel the
+        // compositing step blends.
+        let original_mask = binarize(mask).context("failed to binarize AOT compositing mask")?;
 
         let (input_width, input_height) = if original.width().max(original.height()) > max_side {
             resize_dimensions(original.width(), original.height(), max_side)
@@ -56,10 +51,11 @@ impl Processor {
             original.dimensions()
         };
         let input_image = resize_rgb(&original, input_width, input_height)?;
-        let input_mask = resize_gray(mask, input_width, input_height)?;
+        let input_mask = binarize(&resize_gray(mask, input_width, input_height)?)
+            .context("failed to binarize AOT model mask")?;
 
-        let pad_bottom = 128_u32.saturating_sub(input_height);
-        let pad_right = 128_u32.saturating_sub(input_width);
+        let pad_bottom = tile_padding(input_height);
+        let pad_right = tile_padding(input_width);
         let image_tensor = Tensor::from_slice(input_image.as_raw())
             .view([i64::from(input_height), i64::from(input_width), 3])
             .permute([2, 0, 1])
@@ -73,12 +69,9 @@ impl Processor {
             .unsqueeze(0)
             .unsqueeze(0)
             .to_device(self.device)
-            .to_kind(Kind::Float)
-            / 255.0;
-        let image_tensor = pad_bottom_right_reflect(image_tensor, pad_bottom, pad_right);
-        let mask_tensor = pad_bottom_right_reflect(mask_tensor, pad_bottom, pad_right)
-            .ge(0.5)
             .to_kind(Kind::Float);
+        let image_tensor = pad_bottom_right_reflect(image_tensor, pad_bottom, pad_right);
+        let mask_tensor = pad_bottom_right_reflect(mask_tensor, pad_bottom, pad_right);
         let masked_image = image_tensor * (mask_tensor.ones_like() - &mask_tensor);
 
         let output = model.forward(&masked_image, &mask_tensor);
@@ -107,6 +100,30 @@ impl Processor {
         }
         Ok(output)
     }
+}
+
+/// The reflection padding that brings `side` to a size the network accepts.
+///
+/// The head downsamples by four before the tail upsamples again, so a side that
+/// is not a multiple of four shortens the output and breaks the crop; sides
+/// under 128 are padded to 128 as upstream does, and larger ones to the next
+/// multiple of four.
+fn tile_padding(side: u32) -> u32 {
+    side.max(128).next_multiple_of(4) - side
+}
+
+/// The binary mask BallonsTranslator keeps: a pixel is masked from 127 up, the
+/// threshold the compositing step in `call` also uses.
+fn binarize(mask: &GrayImage) -> Result<GrayImage> {
+    GrayImage::from_raw(
+        mask.width(),
+        mask.height(),
+        mask.as_raw()
+            .iter()
+            .map(|&value| u8::from(value >= 127))
+            .collect(),
+    )
+    .context("failed to build a binary AOT mask")
 }
 
 fn resize_dimensions(width: u32, height: u32, max_side: u32) -> (u32, u32) {
@@ -204,5 +221,39 @@ fn python_round(value: f64) -> i64 {
         }
     } else {
         value.round() as i64
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{binarize, tile_padding};
+    use image::{GrayImage, Luma};
+
+    #[test]
+    fn tiles_are_padded_to_128_or_the_next_multiple_of_four() {
+        for side in [1_u32, 100, 127, 128, 129, 130, 131, 200, 1023] {
+            let padded = side + tile_padding(side);
+            assert_eq!(padded, side.max(128).next_multiple_of(4), "side {side}");
+            assert_eq!(padded % 4, 0, "side {side}");
+            assert!(padded >= 128, "side {side}");
+        }
+        assert_eq!(tile_padding(128), 0);
+        assert_eq!(tile_padding(130), 2);
+    }
+
+    #[test]
+    fn masks_are_binary_at_the_compositing_threshold() {
+        let mut mask = GrayImage::new(5, 1);
+        for (x, value) in [0_u8, 126, 127, 128, 255].into_iter().enumerate() {
+            mask.put_pixel(x as u32, 0, Luma([value]));
+        }
+
+        let binary = binarize(&mask).unwrap();
+
+        assert_eq!(
+            binary.as_raw(),
+            &[0_u8, 0, 1, 1, 1],
+            "the model mask and the compositing mask share the 127 threshold"
+        );
     }
 }

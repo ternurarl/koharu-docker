@@ -105,7 +105,11 @@ impl KoharuLayoutRFDetrImageProcessor {
         let indexes = indexes.i(0);
         let query_indexes = indexes.floor_divide_scalar(5);
         let labels = indexes.remainder(5);
+        // Every constant below takes the checkpoint's kind. A BF16 GPU run
+        // mixed with FP32 constants would promote each product mid-postprocess,
+        // and the tensors that combine these values expect the model's kind.
         let thresholds = Tensor::from_slice(&thresholds.with_background())
+            .to_kind(scores.kind())
             .to_device(scores.device())
             .index_select(0, &labels);
         let keep = scores.gt_tensor(&thresholds);
@@ -125,14 +129,15 @@ impl KoharuLayoutRFDetrImageProcessor {
         let boxes = output.pred_boxes.i(0).index_select(0, &query_indexes);
         let center = boxes.i((.., 0..2));
         let half_size = boxes.i((.., 2..4)) / 2.0;
-        let boxes = Tensor::cat(&[&center - &half_size, &center + &half_size], 1)
-            * Tensor::from_slice(&[
-                image_width as f32,
-                image_height as f32,
-                image_width as f32,
-                image_height as f32,
-            ])
-            .to_device(output.pred_boxes.device());
+        let page = Tensor::from_slice(&[
+            image_width as f32,
+            image_height as f32,
+            image_width as f32,
+            image_height as f32,
+        ])
+        .to_kind(output.pred_boxes.kind())
+        .to_device(output.pred_boxes.device());
+        let boxes = Tensor::cat(&[&center - &half_size, &center + &half_size], 1) * page;
 
         let floats = Tensor::cat(&[scores.unsqueeze(1), boxes], 1);
         let floats = tensor_to_vec_f32(&floats)?;
@@ -376,7 +381,11 @@ fn tensor_to_vec_u8(tensor: &Tensor) -> Result<Vec<u8>> {
 
 #[cfg(test)]
 mod tests {
-    use super::{KoharuLayoutThresholds, one_label_per_query, validate_thresholds};
+    use super::super::model::{MaskFeatures, Output};
+    use super::{
+        Kind, KoharuLayoutRFDetrImageProcessor, KoharuLayoutThresholds, ResolutionPolicy, Tensor,
+        one_label_per_query, validate_thresholds,
+    };
 
     #[test]
     fn each_query_keeps_its_text_or_else_its_best_class() {
@@ -399,5 +408,101 @@ mod tests {
 
         let error = validate_thresholds(thresholds).unwrap_err();
         assert!(error.to_string().contains("onomatopoeia"));
+    }
+
+    /// A BF16 checkpoint output must postprocess without mixing kinds: an FP32
+    /// constant would promote the box and threshold products to FP32 mid-run.
+    /// The box geometry below is exact in BF16, so a promoted product that
+    /// changed the numbers would show up here.
+    #[tokio::test]
+    async fn bf16_outputs_are_postprocessed_without_mixing_kinds() {
+        koharu_runtime::Runtime::discover([koharu_runtime::Feature::Torch])
+            .unwrap()
+            .initialize()
+            .await
+            .unwrap();
+        const QUERIES: i64 = 300;
+        const CHANNELS: i64 = 4;
+        const MASK: i64 = 54;
+        // A 216-pixel square target keeps the mask grid at 54 pixels; the
+        // processor itself accepts any policy that resolves to that.
+        let processor = KoharuLayoutRFDetrImageProcessor {
+            policy: ResolutionPolicy::Square(216),
+            num_select: QUERIES as i64,
+            class_names: vec![
+                "text".to_owned(),
+                "onomatopoeia".to_owned(),
+                "bubble".to_owned(),
+                "panel".to_owned(),
+            ],
+        };
+
+        // Query 0 is text and carries the only mask that projects positive.
+        let mut logits = vec![-12.0f32; (QUERIES * 5) as usize];
+        logits[0] = 12.0;
+        let pred_logits = Tensor::from_slice(&logits)
+            .view([1, QUERIES, 5])
+            .to_kind(Kind::BFloat16);
+        let mut boxes = vec![0.0f32; (QUERIES * 4) as usize];
+        boxes[..4].copy_from_slice(&[0.5, 0.5, 0.25, 0.25]);
+        let pred_boxes = Tensor::from_slice(&boxes)
+            .view([1, QUERIES, 4])
+            .to_kind(Kind::BFloat16);
+        let mut query = vec![0.0f32; (QUERIES * CHANNELS) as usize];
+        query[0] = 1.0;
+        let query = Tensor::from_slice(&query)
+            .view([1, QUERIES, CHANNELS])
+            .to_kind(Kind::BFloat16);
+        let mut spatial = vec![-1.0f32; (CHANNELS * MASK * MASK) as usize];
+        for y in 5..15 {
+            for x in 10..20 {
+                spatial[(y * MASK + x) as usize] = 1.0;
+            }
+        }
+        let spatial = Tensor::from_slice(&spatial)
+            .view([1, CHANNELS, MASK, MASK])
+            .to_kind(Kind::BFloat16);
+        let bias = Tensor::from_slice(&[0.0f32]).to_kind(Kind::BFloat16);
+        let output = Output {
+            pred_logits,
+            pred_boxes,
+            masks: MaskFeatures::from_parts(spatial, query, bias),
+        };
+
+        let thresholds = KoharuLayoutThresholds {
+            text: 0.3,
+            onomatopoeia: 0.4,
+            bubble: 0.4,
+            panel: 0.5,
+        };
+        let detections = processor
+            .postprocess(&output, 216, 216, thresholds)
+            .unwrap();
+
+        assert_eq!(detections.detections.len(), 1);
+        let detection = &detections.detections[0];
+        assert_eq!(detection.label, "text");
+        assert_eq!(detection.bbox, [81.0, 81.0, 135.0, 135.0]);
+        assert!(detection.score > 0.99);
+        assert_eq!(
+            (
+                detection.mask.x,
+                detection.mask.y,
+                detection.mask.width,
+                detection.mask.height
+            ),
+            (40, 20, 40, 40)
+        );
+        // Bilinear interpolation leaves the mask's four corners at zero, so
+        // the area is the extent minus those corners.
+        assert_eq!(detection.mask.pixels.len(), 40 * 40);
+        let covered = detection
+            .mask
+            .pixels
+            .iter()
+            .filter(|&&pixel| pixel != 0)
+            .count() as u32;
+        assert_eq!(detection.area, covered);
+        assert!(covered >= 40 * 40 - 4, "covered {covered}");
     }
 }
