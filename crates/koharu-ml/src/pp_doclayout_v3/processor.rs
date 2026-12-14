@@ -5,7 +5,7 @@
 
 use std::cmp::Ordering;
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, bail, ensure};
 use fast_image_resize::{ResizeAlg, ResizeOptions, Resizer};
 use image::{DynamicImage, GenericImageView, GrayImage, Luma};
 use imageproc::{
@@ -65,6 +65,8 @@ impl PPDocLayoutV3ImageProcessor {
     pub fn preprocess(&self, image: &DynamicImage, device: Device) -> Result<Tensor> {
         let rgb = image.to_rgb8();
         let (width, height) = rgb.dimensions();
+        // A zero extent cannot be reshaped into `[1, height, width, 3]` and cannot be upsampled.
+        ensure!(width > 0 && height > 0, "image dimensions must be non-zero");
 
         let mut pixel_values = Tensor::from_slice(rgb.as_raw())
             .view([1, height as i64, width as i64, 3])
@@ -537,4 +539,29 @@ fn rect_polygon_i32(x_min: i32, y_min: i32, x_max: i32, y_max: i32) -> Vec<[f32;
         [x_max as f32, y_max as f32],
         [x_min as f32, y_max as f32],
     ]
+}
+
+#[cfg(test)]
+mod tests {
+    use image::{DynamicImage, GrayImage, RgbImage};
+    use koharu_torch::Device;
+
+    use super::PPDocLayoutV3ImageProcessor;
+
+    #[test]
+    fn preprocess_rejects_zero_width_or_zero_height_images() {
+        // Resizing to the configured size would otherwise hide the empty extent.
+        let processor = PPDocLayoutV3ImageProcessor::default();
+        for image in [
+            DynamicImage::ImageRgb8(RgbImage::new(0, 4)),
+            DynamicImage::ImageRgb8(RgbImage::new(4, 0)),
+            DynamicImage::ImageLuma8(GrayImage::new(0, 0)),
+        ] {
+            let error = processor
+                .preprocess(&image, Device::Cpu)
+                .err()
+                .expect("zero-sized images must be rejected before tensor construction");
+            assert_eq!(error.to_string(), "image dimensions must be non-zero");
+        }
+    }
 }

@@ -561,6 +561,104 @@ async fn pipeline_removal_respects_entity_lifecycle_owner() {
 }
 
 #[tokio::test]
+async fn promote_children_removal_ignores_descendant_lifecycle_ownership() {
+    let mut session = Session::memory().await.unwrap();
+    let mut page_id = None;
+    let patch = session
+        .snapshot()
+        .patch(|edit| {
+            page_id = Some(edit.add_page(page(), At::End)?);
+            Ok(())
+        })
+        .unwrap();
+    let snapshot = session.commit(patch).await.unwrap().snapshot;
+    let page = page_id.unwrap();
+
+    let owner = Generation::new(ProducerId::new("dev.koharu.pipeline.layout").unwrap());
+    let mut edit = snapshot.edit_as(owner.clone());
+    let container = edit.add_entity(page, At::End).unwrap();
+    let child = edit.add_text_content(container, At::End).unwrap();
+    let snapshot = session
+        .commit(edit.finish().unwrap())
+        .await
+        .unwrap()
+        .snapshot;
+
+    // Only the promoted child changes owner; the removed container stays with `owner`.
+    let claim = snapshot
+        .patch(|edit| edit.promote_entity_to_user(child))
+        .unwrap();
+    let snapshot = session.commit(claim).await.unwrap().snapshot;
+
+    let mut remove = snapshot.edit_as(owner);
+    remove
+        .remove_entity(container, RemovePolicy::PromoteChildren)
+        .unwrap();
+    let snapshot = session
+        .commit(remove.finish().unwrap())
+        .await
+        .unwrap()
+        .snapshot;
+    assert_eq!(snapshot.parent(child).unwrap(), Some(page));
+    assert!(matches!(
+        snapshot.entity(container),
+        Err(Error::EntityNotFound(_))
+    ));
+}
+
+#[tokio::test]
+async fn promote_children_removal_only_checks_relations_of_the_removed_container() {
+    let mut session = Session::memory().await.unwrap();
+    let kind = RelationKind::new("dev.koharu.test.promote-children").unwrap();
+    let mut ids = None;
+    let patch = session
+        .snapshot()
+        .patch(|edit| {
+            let page = edit.add_page(page(), At::End)?;
+            let container = edit.add_entity(page, At::End)?;
+            let child = edit.add_text_content(container, At::End)?;
+            let target = edit.add_entity(page, At::End)?;
+            let child_relation = edit.add_relation(kind.clone(), child, target)?;
+            let related_container = edit.add_entity(page, At::End)?;
+            let container_relation = edit.add_relation(kind.clone(), related_container, target)?;
+            ids = Some((
+                page,
+                container,
+                child,
+                child_relation,
+                related_container,
+                container_relation,
+            ));
+            Ok(())
+        })
+        .unwrap();
+    let snapshot = session.commit(patch).await.unwrap().snapshot;
+    let (page, container, child, child_relation, related_container, container_relation) =
+        ids.unwrap();
+
+    let patch = snapshot
+        .patch(|edit| edit.remove_entity(container, RemovePolicy::PromoteChildren))
+        .unwrap();
+    let snapshot = session.commit(patch).await.unwrap().snapshot;
+    assert_eq!(snapshot.parent(child).unwrap(), Some(page));
+    assert!(matches!(
+        snapshot.entity(container),
+        Err(Error::EntityNotFound(_))
+    ));
+    assert_eq!(
+        snapshot.relation(child_relation).unwrap().value().source,
+        child
+    );
+
+    // The relation stays incident to the removed container itself, so promotion is still refused.
+    assert!(matches!(
+        snapshot.patch(|edit| edit.remove_entity(related_container, RemovePolicy::PromoteChildren)),
+        Err(Error::IncidentRelations(id)) if id == related_container
+    ));
+    assert!(snapshot.relation(container_relation).is_ok());
+}
+
+#[tokio::test]
 async fn typed_page_entity_and_components_round_trip() {
     let mut session = Session::memory().await.unwrap();
     let patch = session

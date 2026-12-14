@@ -15,4 +15,10 @@ cargo clippy --no-deps -p koharu-rpc -- -D warnings
 cargo clippy --no-deps -p koharu-pipeline --bin pipeline-task -- -D warnings
 
 cargo clippy --no-deps -p koharu-ml -p koharu-pipeline --lib -- -D warnings -A clippy::all
-cargo test -p koharu-ml -p koharu-pipeline -p koharu-renderer -p koharu-leptonica -p koharu-runtime -p koharu-translator -p koharu-rpc --lib
+# Library unit tests for the headless pipeline and every crate whose behaviour
+# the headless pipeline depends on. Keeping them in one invocation stops a
+# regression from hiding behind a package the old command never selected.
+cargo test -p koharu-ml -p koharu-pipeline -p koharu-renderer -p koharu-leptonica -p koharu-runtime -p koharu-translator -p koharu-rpc -p koharu-scene -p koharu-storage -p koharu-torch -p koharu-llama -p koharu-diffusion -p koharu-config -p koharu-secrets --lib
+# The leptonica bindings have no library tests; their coverage lives in this
+# integration test.
+cargo test -p koharu-leptonica --test leptonica
