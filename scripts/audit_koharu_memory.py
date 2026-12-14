@@ -11,14 +11,28 @@ import subprocess
 import sys
 from collections import defaultdict
 from pathlib import Path
+from stat import S_ISREG
 
 PAGE_SIZE = os.sysconf("SC_PAGE_SIZE") if os.name == "posix" else 4096
 TARGETS = (
-    ("detection", "models--mayocream--koharu-layout-rfdetr-seg-2xl-1152", "aed55fdb8ca953c6bec33cf6ed6dd52a9b72bfa2", "model.safetensors"),
+    ("detection", "models--mayocream--koharu-layout-highres", "68077eb09401a46e548190ff2786bd405113ea8b", "model.safetensors"),
     ("baberu", "models--genshiai-daichi--baberu-ocr", "d9cc13153e9a1cd8fdfa3b7b1cc329da2020aeae", "model.safetensors"),
     ("lama", "models--mayocream--lama-manga", "f91c85b26913b3e83f9877867b4c336da3675238", "lama-manga.safetensors"),
 )
 IMAGE_SUFFIXES = {".png", ".jpg", ".jpeg", ".webp", ".bmp", ".gif", ".tif", ".tiff"}
+# `koharu_runtime::Store` keeps Hugging Face snapshots at
+# `<data dir>/packages/hugging-face/models`, and the headless server's data
+# directory defaults to the platform data-local directory plus "Koharu".
+# A process that never configures the store falls back to `Store::root`, which
+# is the platform cache directory plus "koharu/packages".
+STORE_SUFFIXES = (
+    ".local/share/Koharu/packages/hugging-face/models",
+    ".cache/koharu/packages/hugging-face/models",
+)
+# Every file below a package directory is a downloaded artifact: model weights
+# or a runtime library. Paths are compared lowercased, so the needle is too.
+PACKAGE_DIRECTORY = "koharu/packages/"
+ANONYMOUS_PATH = "[anonymous]"
 # Resident anonymous memory may wobble by a few MiB across a task; only a
 # sustained increase is the leak this audit is looking for.
 RSS_ANON_SLACK_KIB = 4096
@@ -97,16 +111,50 @@ def rollup(pid: int) -> dict[str, int]:
     return values
 
 
+ADDRESS_RANGE = re.compile(r"^[0-9a-fA-F]+-[0-9a-fA-F]+\s")
+
+
+def mapping_path(line: str) -> str:
+    """The pathname column of one `/proc` maps or smaps line.
+
+    The first five columns of a mapping line are fixed (address range,
+    permissions, offset, device, inode), so the remainder is the pathname as a
+    whole. Splitting on every whitespace run instead cuts a `memfd` name at its
+    first space, which turns `/memfd:name (deleted)` into `(deleted)` and makes
+    an anonymous mapping look like an unrelated file.
+    """
+    columns = line.split(None, 5)
+    return columns[5] if len(columns) == 6 else ANONYMOUS_PATH
+
+
+def mapping_size(line: str) -> int:
+    start, end = line.split(None, 1)[0].split("-")
+    return int(end, 16) - int(start, 16)
+
+
+def is_anonymous(path: str) -> bool:
+    """Whether a mapping path holds memory private to the process.
+
+    A `memfd` is listed as `/memfd:<name>`; one whose name the kernel already
+    reclaimed keeps a `(deleted)` suffix, so the prefix is what identifies it.
+    """
+    return (
+        path in ("[heap]", "[stack]")
+        or path.startswith("[anon")
+        or path.startswith("/memfd:")
+        or path.startswith("memfd:")
+        or path.startswith("anon_inode:")
+    )
+
+
 def swap_by_mapping(pid: int) -> list[dict[str, int | str]]:
     rows: list[dict[str, int | str]] = []
     current: dict[str, int | str] | None = None
-    header = re.compile(r"^[0-9a-f]+-[0-9a-f]+\s")
     for line in read_text(Path(f"/proc/{pid}/smaps")).splitlines():
-        if header.match(line):
+        if ADDRESS_RANGE.match(line):
             if current and int(current["swap_kib"]):
                 rows.append(current)
-            path = line.split(None, 5)[-1] if len(line.split()) >= 6 else "[anonymous]"
-            current = {"path": path, "swap_kib": 0, "rss_kib": 0, "size_kib": 0}
+            current = {"path": mapping_path(line), "swap_kib": 0, "rss_kib": 0, "size_kib": 0}
             continue
         if current is None or ":" not in line:
             continue
@@ -125,9 +173,6 @@ def swap_by_mapping(pid: int) -> list[dict[str, int | str]]:
     return sorted(rows, key=lambda item: int(item["swap_kib"]), reverse=True)
 
 
-ADDRESS_RANGE = re.compile(r"^[0-9a-fA-F]+-[0-9a-fA-F]+\s")
-
-
 def mapping_lines(pid: int) -> list[str]:
     """Raw /proc/PID/maps lines, excluding any error placeholder.
 
@@ -144,11 +189,10 @@ def mapping_lines(pid: int) -> list[str]:
 def map_files(pid: int) -> list[tuple[str, int]]:
     sizes: dict[str, int] = defaultdict(int)
     for line in mapping_lines(pid):
-        parts = line.split()
-        if len(parts) < 6:
+        path = mapping_path(line)
+        if path == ANONYMOUS_PATH:
             continue
-        start, end = parts[0].split("-")
-        sizes[parts[-1]] += int(end, 16) - int(start, 16)
+        sizes[path] += mapping_size(line)
     return sorted(sizes.items(), key=lambda item: item[1], reverse=True)
 
 
@@ -161,23 +205,27 @@ def anonymous_mappings(pid: int) -> dict[str, int]:
     """
     sizes: dict[str, int] = defaultdict(int)
     for line in mapping_lines(pid):
-        parts = line.split()
-        start, end = parts[0].split("-")
-        path = parts[-1] if len(parts) >= 6 else "[anonymous]"
-        if path in ("[heap]", "[stack]") or path.startswith("[anon") or path.startswith("/memfd:") or path.startswith("anon_inode:"):
-            sizes[path] += int(end, 16) - int(start, 16)
+        path = mapping_path(line)
+        if is_anonymous(path):
+            sizes[path] += mapping_size(line)
     return dict(sizes)
 
 
 def category(path: str) -> str:
-    lower = path.lower()
-    if lower.endswith(".safetensors"):
+    """Which kind of memory a mapped path belongs to.
+
+    The package directory is spelled with a capital `K` by the headless
+    server's data directory and with a lower-case `k` by the cache fallback, so
+    the comparison is made case-insensitively.
+    """
+    lowered = path.lower()
+    if lowered.endswith(".safetensors"):
         return "model_weights"
-    if ".so" in lower or "/Koharu/packages/" in lower:
+    if ".so" in lowered or PACKAGE_DIRECTORY in lowered:
         return "runtime_libraries"
-    if Path(lower).suffix in IMAGE_SUFFIXES:
+    if Path(lowered).suffix in IMAGE_SUFFIXES:
         return "project_images"
-    if path == "[heap]" or path.startswith("[anon"):
+    if is_anonymous(path):
         return "anonymous"
     return "other"
 
@@ -201,22 +249,65 @@ def cgroup_memory(path: str) -> dict[str, int]:
     return values
 
 
-def cache_roots() -> list[Path]:
-    roots = [Path("/home/koharu/.cache/koharu/packages/hugging-face/hub")]
-    roots.extend(Path("/home").glob("*/.cache/koharu/packages/hugging-face/hub"))
-    roots.extend(Path("/").glob("*/.cache/koharu/packages/hugging-face/hub"))
-    return [root for root in roots if root.is_dir()]
+def is_directory(path: Path) -> bool:
+    """`Path.is_dir` that reports an unreadable path as absent.
+
+    `/proc/PID/root` is unreadable to a process that may not attach to the
+    audited one, and an audit must report what it can reach instead of failing.
+    """
+    try:
+        return path.is_dir()
+    except OSError:
+        return False
 
 
-def model_files() -> list[dict[str, int | str]]:
+def home_store_roots(prefix: Path) -> list[Path]:
+    """The package stores of every user below one filesystem root."""
+    roots = []
+    for home in [prefix / "root", *sorted((prefix / "home").glob("*"))]:
+        for suffix in STORE_SUFFIXES:
+            candidate = home / suffix
+            if is_directory(candidate):
+                roots.append(candidate)
+    return roots
+
+
+def store_roots(pid: int) -> list[Path]:
+    """Directories that can hold the audited process's model snapshots.
+
+    The headless server configures `koharu_runtime::Store` at
+    `<data dir>/packages`, and its data directory defaults to the platform
+    data-local directory plus "Koharu", which is `~/.local/share/Koharu` on
+    Linux. A process that never configures the store falls back to the
+    platform cache directory, `~/.cache/koharu/packages`.
+
+    Python can run on the host while the audited server runs in a container, so
+    the process's own root is searched first: `/proc/PID/root/home/...` is that
+    container's real store path, and the host's home directories are the
+    fallback for a server running directly on the host.
+    """
+    roots = []
+    for prefix in (Path(f"/proc/{pid}/root"), Path("/")):
+        roots.extend(home_store_roots(prefix))
+    return roots
+
+
+def model_files(pid: int) -> list[dict[str, int | str]]:
     found = []
+    seen: set[str] = set()
     for label, repository, revision, filename in TARGETS:
-        for root in cache_roots():
+        for root in store_roots(pid):
             path = root / repository / "snapshots" / revision / filename
-            if not path.is_file():
+            try:
+                # `/proc/PID/root/home/x` and `/home/x` name the same file.
+                resolved = str(path.resolve())
+                info = path.stat()
+            except OSError:
                 continue
-            stat = path.stat()
-            found.append({"model": label, "path": str(path), "bytes": stat.st_size, "inode": stat.st_ino})
+            if not S_ISREG(info.st_mode) or resolved in seen:
+                continue
+            seen.add(resolved)
+            found.append({"model": label, "path": str(path), "bytes": info.st_size, "inode": info.st_ino})
     return found
 
 
@@ -304,7 +395,12 @@ def main() -> None:
         type=Path,
         help="a report.json taken before the task; prints the acceptance verdict",
     )
-    parser.add_argument("--output", type=Path, default=Path("/home/qinzhu") / f"koharu-memory-audit-{dt.datetime.now():%Y%m%d-%H%M%S}")
+    parser.add_argument(
+        "--output",
+        type=Path,
+        default=Path.cwd() / f"koharu-memory-audit-{dt.datetime.now():%Y%m%d-%H%M%S}",
+        help="directory the report files are written to (default: ./koharu-memory-audit-<timestamp>)",
+    )
     args = parser.parse_args()
     if hasattr(os, "geteuid") and os.geteuid() != 0:
         print("warning: not root; smaps and file descriptors may be incomplete", file=sys.stderr)
@@ -316,7 +412,7 @@ def main() -> None:
     groups: dict[str, int] = defaultdict(int)
     for path, size in maps:
         groups[category(path)] += size
-    models = model_files()
+    models = model_files(pid)
     swapped = swap_by_mapping(pid)
     group = cgroup_path(pid)
     uid = os.stat(f"/proc/{pid}").st_uid
@@ -370,6 +466,10 @@ def main() -> None:
     write_text(args.output / "summary.txt", "\n".join(lines) + "\n")
     print("\n".join(lines))
     print(f"output={args.output}")
+    if failures:
+        # The audit is a gate for the caller's script: a comparison that did not
+        # hold must fail the run, not just print FAIL lines.
+        sys.exit(1)
 
 
 if __name__ == "__main__":

@@ -1,11 +1,11 @@
 use std::collections::HashSet;
 
 use anyhow::{Context, Result, bail};
-use proc_macro2::{Span, TokenStream};
-use quote::{format_ident, quote};
+use proc_macro2::{Span, TokenStream, TokenTree};
+use quote::quote;
 use syn::{
-    Abi, Attribute, Expr, ExprLit, FnArg, ForeignItem, GenericArgument, Item, Lit, LitStr, Meta,
-    Pat, PathArguments, Signature, Type, Visibility,
+    Abi, Attribute, Expr, ExprLit, FnArg, ForeignItem, GenericArgument, Ident, Item, Lit, LitStr,
+    Meta, Pat, PathArguments, Signature, Type, Visibility,
 };
 
 struct Function {
@@ -53,7 +53,7 @@ pub fn rewrite_bindings_for_libraries(source: &str, library_names: &[String]) ->
     }
 
     let file_attrs = file.attrs;
-    let helper = loader_tokens(library_names);
+    let helper = loader_tokens(library_names)?;
     let adapters = functions
         .iter()
         .map(adapter_tokens)
@@ -78,17 +78,84 @@ pub fn rewrite_bindings_for_libraries(source: &str, library_names: &[String]) ->
     Ok(source)
 }
 
-fn loader_tokens(library_names: &[String]) -> TokenStream {
+/// Items the generated module defines outside every adapter.
+///
+/// A C parameter with one of these names would shadow the item the adapter
+/// body calls, so parameter names step aside before such a body is written.
+const RESERVED_NAMES: &[&str] = &[
+    "__KOHARU_BINDGEN_LIBRARY_NAMES",
+    "__KOHARU_BINDGEN_LIBRARIES",
+    "__koharu_bindgen_library_file_name",
+    "__koharu_bindgen_bundled_library_paths",
+    "__koharu_bindgen_already_loaded_library",
+    "__koharu_bindgen_open_library",
+    "__koharu_bindgen_fill_missing",
+    "__koharu_bindgen_load",
+];
+
+fn reserved_names() -> HashSet<String> {
+    RESERVED_NAMES
+        .iter()
+        .map(|name| (*name).to_owned())
+        .collect()
+}
+
+/// A free, plain identifier derived from `base`.
+///
+/// A raw identifier cannot be extended (`r#type` followed by `_` is not a
+/// token) and a Rust keyword cannot name a plain binding, so both fall back to
+/// a trailing underscore. Each iteration makes the candidate one character
+/// longer, which is what makes the loop terminate.
+fn fresh_ident(base: &str, used: &mut HashSet<String>) -> Ident {
+    let mut candidate = base.trim_start_matches("r#").to_owned();
+    while used.contains(&candidate) || syn::parse_str::<Ident>(&candidate).is_err() {
+        candidate.push('_');
+    }
+    used.insert(candidate.clone());
+    Ident::new(&candidate, Span::call_site())
+}
+
+/// Records every identifier that appears in `tokens`, both namespaces included.
+fn collect_identifiers(tokens: TokenStream, names: &mut HashSet<String>) {
+    for token in tokens {
+        match token {
+            TokenTree::Ident(ident) => {
+                names.insert(ident.to_string());
+            }
+            TokenTree::Group(group) => collect_identifiers(group.stream(), names),
+            TokenTree::Punct(_) | TokenTree::Literal(_) => {}
+        }
+    }
+}
+
+/// The library-slot state machine the generated loader runs.
+///
+/// The generated bindings are only compiled by the `*-sys` crates that invoke
+/// the build script, so the source lives in its own file: this crate's tests
+/// compile the same file with `include!` and drive it directly.
+fn library_state_items() -> Result<Vec<Item>> {
+    let source = include_str!("template/library_state.rs");
+    let file = syn::parse_file(source).context("failed to parse the library state template")?;
+    Ok(file.items)
+}
+
+fn loader_tokens(library_names: &[String]) -> Result<TokenStream> {
     let library_names = library_names
         .iter()
         .map(|library_name| LitStr::new(library_name, Span::call_site()))
         .collect::<Vec<_>>();
+    let library_state = library_state_items()?;
 
-    quote! {
+    Ok(quote! {
         const __KOHARU_BINDGEN_LIBRARY_NAMES: &[&str] = &[#(#library_names),*];
 
-        static __KOHARU_BINDGEN_LIBRARIES: ::std::sync::OnceLock<::std::vec::Vec<::libloading::Library>> =
-            ::std::sync::OnceLock::new();
+        /// One slot per `__KOHARU_BINDGEN_LIBRARY_NAMES` entry; `None` means that
+        /// library has not loaded yet and the next lookup will retry it.
+        static __KOHARU_BINDGEN_LIBRARIES: ::std::sync::Mutex<
+            ::std::vec::Vec<::std::option::Option<::libloading::Library>>,
+        > = ::std::sync::Mutex::new(::std::vec::Vec::new());
+
+        #(#library_state)*
 
         fn __koharu_bindgen_library_file_name(library_name: &str) -> ::std::string::String {
             if cfg!(target_os = "windows") {
@@ -167,47 +234,52 @@ fn loader_tokens(library_names: &[String]) -> TokenStream {
                 .map_err(|error| error.to_string())
         }
 
-        unsafe fn __koharu_bindgen_libraries() -> &'static [::libloading::Library] {
-            __KOHARU_BINDGEN_LIBRARIES.get_or_init(|| {
-                let mut libraries = ::std::vec::Vec::new();
-                let mut errors = ::std::vec::Vec::new();
-
-                for library_name in __KOHARU_BINDGEN_LIBRARY_NAMES {
-                    let library_file_name = __koharu_bindgen_library_file_name(library_name);
-                    match unsafe { __koharu_bindgen_open_library(&library_file_name) } {
-                        Ok(library) => libraries.push(library),
-                        Err(error) => errors.push(::std::format!("{library_file_name}: {error}")),
-                    }
-                }
-
-                if libraries.is_empty() {
-                    panic!(
-                        "failed to load any dynamic library from [{}]: {}",
-                        __KOHARU_BINDGEN_LIBRARY_NAMES.join(", "),
-                        errors.join("; ")
-                    );
-                }
-
-                libraries
-            }).as_slice()
-        }
-
         unsafe fn __koharu_bindgen_load<F: Copy>(name: &[u8]) -> F {
-            for library in unsafe { __koharu_bindgen_libraries() } {
-                if let Ok(symbol) = unsafe { library.get::<F>(name) } {
-                    return *symbol;
+            // A panicking lookup must not poison every later lookup, so the
+            // guard is released before the panic below.
+            let mut libraries = __KOHARU_BINDGEN_LIBRARIES
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+
+            let errors = __koharu_bindgen_fill_missing(
+                &mut libraries,
+                __KOHARU_BINDGEN_LIBRARY_NAMES,
+                |library_name| {
+                    let library_file_name = __koharu_bindgen_library_file_name(library_name);
+                    unsafe { __koharu_bindgen_open_library(&library_file_name) }
+                },
+            );
+
+            let mut function = ::std::option::Option::None;
+            for library in libraries.iter().flatten() {
+                if let ::std::result::Result::Ok(symbol) = unsafe { library.get::<F>(name) } {
+                    function = ::std::option::Option::Some(*symbol);
+                    break;
                 }
             }
+            ::std::mem::drop(libraries);
 
+            // The loaded libraries stay alive in the static above, so the
+            // function pointer stays valid after the guard is released.
+            if let ::std::option::Option::Some(function) = function {
+                return function;
+            }
+
+            let detail = if errors.is_empty() {
+                ::std::string::String::new()
+            } else {
+                ::std::format!("; failed to load: {}", errors.join("; "))
+            };
             panic!(
-                "missing symbol {} in dynamic libraries [{}]",
+                "missing symbol {} in dynamic libraries [{}]{}",
                 ::std::string::String::from_utf8_lossy(name)
                     .trim_end_matches('\0'),
-                __KOHARU_BINDGEN_LIBRARY_NAMES.join(", ")
+                __KOHARU_BINDGEN_LIBRARY_NAMES.join(", "),
+                detail
             )
         }
 
-    }
+    })
 }
 
 fn adapter_tokens(function: &Function) -> Result<TokenStream> {
@@ -233,15 +305,30 @@ fn adapter_tokens(function: &Function) -> Result<TokenStream> {
     let arg_names = &signature.arg_names;
     let arg_types = &signature.arg_types;
 
+    // The body lives inside the parameter scope: a parameter named `function`
+    // shadows the binding that receives the function pointer, and a parameter
+    // type named `FnPtr` hides behind a local `type FnPtr` alias. Both
+    // namespaces are collected before the locals are named.
+    let mut used_locals = reserved_names();
+    used_locals.extend(signature.arg_names.iter().map(ToString::to_string));
+    for ty in arg_types.iter() {
+        collect_identifiers(quote!(#ty), &mut used_locals);
+    }
+    collect_identifiers(quote!(#output), &mut used_locals);
+    let fn_ptr_type = fresh_ident("FnPtr", &mut used_locals);
+    let fn_static = fresh_ident("FN", &mut used_locals);
+    let fn_binding = fresh_ident("function", &mut used_locals);
+
     Ok(quote! {
         #(#attrs)*
         #vis unsafe fn #fn_name(#(#wrapper_inputs),*) #output {
-            type FnPtr = unsafe #abi fn(#(#arg_types),*) #output;
-            static FN: ::std::sync::OnceLock<FnPtr> = ::std::sync::OnceLock::new();
-            let function = FN.get_or_init(|| unsafe {
-                __koharu_bindgen_load::<FnPtr>(concat!(#symbol, "\0").as_bytes())
+            type #fn_ptr_type = unsafe #abi fn(#(#arg_types),*) #output;
+            static #fn_static: ::std::sync::OnceLock<#fn_ptr_type> =
+                ::std::sync::OnceLock::new();
+            let #fn_binding = #fn_static.get_or_init(|| unsafe {
+                __koharu_bindgen_load::<#fn_ptr_type>(concat!(#symbol, "\0").as_bytes())
             });
-            unsafe { function(#(#arg_names),*) }
+            unsafe { #fn_binding(#(#arg_names),*) }
         }
     })
 }
@@ -256,7 +343,8 @@ fn adapter_signature(sig: &Signature) -> Result<AdapterSignature> {
     let mut wrapper_inputs = Vec::new();
     let mut arg_names = Vec::new();
     let mut arg_types = Vec::new();
-    let mut used_arg_names = HashSet::new();
+    // Parameter names must not shadow the items the adapter body calls.
+    let mut used_arg_names = reserved_names();
 
     for (index, input) in sig.inputs.iter().enumerate() {
         let FnArg::Typed(pat_type) = input else {
@@ -267,16 +355,11 @@ fn adapter_signature(sig: &Signature) -> Result<AdapterSignature> {
         };
 
         let ty = adapter_type(pat_type.ty.as_ref());
-        let mut ident = match pat_type.pat.as_ref() {
-            Pat::Ident(ident) if ident.ident != "_" => ident.ident.clone(),
-            _ => format_ident!("arg_{index}"),
+        let base = match pat_type.pat.as_ref() {
+            Pat::Ident(ident) if ident.ident != "_" => ident.ident.to_string(),
+            _ => format!("arg_{index}"),
         };
-        if !used_arg_names.insert(ident.to_string()) {
-            ident = format_ident!("arg_{index}");
-            while !used_arg_names.insert(ident.to_string()) {
-                ident = format_ident!("arg_{}", used_arg_names.len());
-            }
-        }
+        let ident = fresh_ident(&base, &mut used_arg_names);
 
         wrapper_inputs.push(quote! { #ident: #ty });
         arg_names.push(ident);
@@ -328,6 +411,9 @@ fn symbol_name(function: &Function) -> String {
         .find_map(link_name)
         .unwrap_or_else(|| function.sig.ident.to_string())
         .trim_start_matches('\u{1}')
+        // `dlsym` takes the C symbol, which never carries bindgen's raw
+        // identifier prefix.
+        .trim_start_matches("r#")
         .to_owned()
 }
 
@@ -350,4 +436,152 @@ fn link_name(attr: &Attribute) -> Option<String> {
 
 fn is_link_attr(attr: &Attribute) -> bool {
     attr.path().is_ident("link_name") || attr.path().is_ident("link_ordinal")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // The generated loader's slot state machine, compiled from the same source
+    // the generator emits into every bindings file.
+    include!("template/library_state.rs");
+
+    fn rewrite(source: &str, libraries: &[&str]) -> String {
+        let libraries = libraries
+            .iter()
+            .map(|library| (*library).to_owned())
+            .collect::<Vec<_>>();
+        rewrite_bindings_for_libraries(source, &libraries).expect("rewrite bindings")
+    }
+
+    #[test]
+    fn renames_an_anonymous_parameter_that_collides_with_a_generated_name() {
+        // The second parameter is anonymous, so the generator names it
+        // `arg_1`, which the first parameter already carries. Resolving that
+        // collision used to re-derive the same taken name forever.
+        let source = rewrite(
+            r#"
+            extern "C" {
+                pub fn collide(arg_1: i32, _: i32) -> i32;
+            }
+            "#,
+            &["demo"],
+        );
+
+        assert!(
+            source.contains("pub unsafe fn collide(arg_1: i32, arg_1_: i32) -> i32"),
+            "{source}"
+        );
+    }
+
+    #[test]
+    fn renames_a_parameter_that_shadows_the_load_helper() {
+        let source = rewrite(
+            r#"
+            extern "C" {
+                pub fn shadow(__koharu_bindgen_load: i32);
+            }
+            "#,
+            &["demo"],
+        );
+
+        assert!(
+            source.contains("pub unsafe fn shadow(__koharu_bindgen_load_: i32)"),
+            "{source}"
+        );
+        assert!(source.contains("__koharu_bindgen_load::<"), "{source}");
+    }
+
+    #[test]
+    fn adapter_locals_do_not_shadow_parameters_or_parameter_types() {
+        let source = rewrite(
+            r#"
+            pub type FnPtr = ::std::os::raw::c_void;
+
+            extern "C" {
+                pub fn shadow(
+                    function: FnPtr,
+                    FN: ::std::os::raw::c_int,
+                ) -> ::std::os::raw::c_int;
+            }
+            "#,
+            &["demo"],
+        );
+        // prettyplease wraps long signatures and types, so the assertions read
+        // the generated text with every whitespace run collapsed.
+        let flat = source.split_whitespace().collect::<Vec<_>>().join(" ");
+
+        assert!(flat.contains("pub unsafe fn shadow("), "{source}");
+        assert!(flat.contains("function: FnPtr,"), "{source}");
+        assert!(
+            flat.contains("type FnPtr_ = unsafe extern \"C\" fn("),
+            "{source}"
+        );
+        assert!(
+            flat.contains("static FN_: ::std::sync::OnceLock<FnPtr_>"),
+            "{source}"
+        );
+        assert!(flat.contains("let function_ = FN_"), "{source}");
+        assert!(flat.contains("function_(function, FN)"), "{source}");
+    }
+
+    #[test]
+    fn strips_the_raw_identifier_prefix_from_symbol_names() {
+        let source = rewrite(
+            r#"
+            extern "C" {
+                pub fn r#type(value: i32) -> i32;
+            }
+            "#,
+            &["demo"],
+        );
+
+        assert!(source.contains(r#"concat!("type", "\0")"#), "{source}");
+        assert!(
+            source.contains("pub unsafe fn r#type(value: i32)"),
+            "{source}"
+        );
+    }
+
+    #[test]
+    fn retries_a_secondary_library_that_failed_to_load() {
+        let mut slots: Vec<Option<&'static str>> = Vec::new();
+        let mut opened: Vec<String> = Vec::new();
+
+        let errors = __koharu_bindgen_fill_missing(&mut slots, &["llama", "mtmd"], |name| {
+            opened.push(name.to_owned());
+            if name == "mtmd" {
+                Err("not on the search path")
+            } else {
+                Ok("llama-handle")
+            }
+        });
+        assert_eq!(errors, ["mtmd: not on the search path"]);
+        assert_eq!(slots, [Some("llama-handle"), None]);
+
+        let errors = __koharu_bindgen_fill_missing(&mut slots, &["llama", "mtmd"], |name| {
+            opened.push(name.to_owned());
+            Ok::<&'static str, &'static str>("mtmd-handle")
+        });
+        assert!(errors.is_empty(), "{errors:?}");
+        assert_eq!(slots, [Some("llama-handle"), Some("mtmd-handle")]);
+        // The library that already loaded is never opened a second time.
+        assert_eq!(opened, ["llama", "mtmd", "mtmd"]);
+    }
+
+    #[test]
+    fn generated_loader_keeps_library_slots_retryable() {
+        let source = rewrite(r#"extern "C" { pub fn f(); }"#, &["llama", "mtmd"]);
+
+        let declaration = source
+            .lines()
+            .find(|line| line.contains("static __KOHARU_BINDGEN_LIBRARIES"))
+            .expect("generated library state declaration");
+        assert!(declaration.contains("Mutex"), "{declaration}");
+        assert!(!declaration.contains("OnceLock"), "{declaration}");
+        assert!(
+            source.contains("__koharu_bindgen_fill_missing("),
+            "{source}"
+        );
+    }
 }
