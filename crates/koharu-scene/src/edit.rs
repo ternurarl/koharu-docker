@@ -222,7 +222,16 @@ impl Edit {
             self.observe_page_order_write();
         }
         let subtree = self.state.page(page)?.descendants(entity)?;
-        for id in &subtree {
+        // Only `Cascade` deletes descendants. `PromoteChildren` keeps them alive under the
+        // container's former parent, so lifecycle authorship and incident relations constrain the
+        // entity that actually disappears rather than the promoted subtree.
+        let removed: &[EntityId] = match policy {
+            RemovePolicy::Cascade => &subtree,
+            RemovePolicy::RejectNonEmpty | RemovePolicy::PromoteChildren => {
+                std::slice::from_ref(&entity)
+            }
+        };
+        for id in removed {
             self.validate_lifecycle_removal(*id)?;
         }
         let children = self
@@ -239,7 +248,7 @@ impl Edit {
         if policy == RemovePolicy::PromoteChildren && entity == page && !children.is_empty() {
             return Err(Error::invalid("page children cannot be promoted"));
         }
-        let incident = subtree
+        let incident = removed
             .iter()
             .flat_map(|id| self.incident_relations(*id))
             .collect::<BTreeSet<_>>();
