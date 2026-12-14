@@ -37,17 +37,12 @@ pub struct OpenProjectRequest {
     pub name: String,
 }
 
-#[derive(Clone, Copy, Deserialize)]
+#[derive(Clone, Copy, Default, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ExportFormat {
+    #[default]
     Rendered,
     Source,
-}
-
-impl Default for ExportFormat {
-    fn default() -> Self {
-        Self::Rendered
-    }
 }
 
 #[derive(Deserialize)]

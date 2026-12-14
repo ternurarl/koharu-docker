@@ -1,7 +1,7 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs::{self, File},
-    path::{Path, PathBuf},
+    path::PathBuf,
     sync::{Arc, Weak},
 };
 
@@ -189,9 +189,9 @@ impl Blobs {
         if let Some(bytes) = self.inner.available.get(&id) {
             return Ok(bytes.clone());
         }
-        let path = self.inner.store.path(id);
+        let store = self.inner.store.clone();
         let lease = self.inner.lease.clone();
-        tokio::task::spawn_blocking(move || map_or_read(&path, lease))
+        tokio::task::spawn_blocking(move || map_or_read(&store, id, lease))
             .await
             .context("blob read task failed")?
     }
@@ -219,6 +219,10 @@ impl Blobs {
 
 struct MappedBlob {
     map: Mmap,
+    /// The store owns the project file lock and, for a temporary project, the
+    /// directory the file lives in. A mapping outlives the session that read
+    /// it, so the bytes keep both alive for as long as they exist.
+    _store: Arc<BlobStore>,
     _lease: Arc<BTreeSet<BlobId>>,
 }
 
@@ -228,18 +232,23 @@ impl AsRef<[u8]> for MappedBlob {
     }
 }
 
-fn map_or_read(path: &Path, lease: Arc<BTreeSet<BlobId>>) -> Result<Bytes> {
-    let file = File::open(path)?;
+fn map_or_read(store: &Arc<BlobStore>, id: BlobId, lease: Arc<BTreeSet<BlobId>>) -> Result<Bytes> {
+    let path = store.path(id);
+    let file = File::open(&path)?;
     let length = file.metadata()?.len();
     if length == 0 {
         return Ok(Bytes::new());
     }
     if length < MMAP_MIN_BYTES {
-        return fs::read(path).map(Bytes::from).map_err(Into::into);
+        return fs::read(&path).map(Bytes::from).map_err(Into::into);
     }
     // SAFETY: published blob paths are immutable. Koharu never truncates or
     // overwrites them, and the retained lease excludes the file from GC until
     // the final owner-backed Bytes value is dropped.
     let map = unsafe { Mmap::map(&file)? };
-    Ok(Bytes::from_owner(MappedBlob { map, _lease: lease }))
+    Ok(Bytes::from_owner(MappedBlob {
+        map,
+        _store: store.clone(),
+        _lease: lease,
+    }))
 }

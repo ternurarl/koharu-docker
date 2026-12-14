@@ -27,6 +27,17 @@ on the rebuilt engine without pulling in Tauri, CEF, GTK, or a window server.
 
 Keep `pipeline-task` alongside the `koharu` binary (or in `PATH`) so pipeline runs can isolate each task in a child process.
 
+## Checks
+
+    bash scripts/check-headless.sh
+
+The script lints `koharu` with `--no-default-features --features headless`,
+`koharu-rpc`, and the `pipeline-task` binary as three separate cargo
+invocations, each denying warnings, and then runs the headless unit tests. They
+are separate on purpose: a `--bin` filter applies to every selected package, so
+one invocation that names `pipeline-task` compiles that binary alone and never
+reaches the server or its transport.
+
 ## Run
 
     docker run --rm -p 4000:4000 \
@@ -40,6 +51,14 @@ The default CMD runs iGPU mode (--gpu): it initializes Torch +
 stable-diffusion.cpp so the Intel UHD 630 (or any Vulkan-capable GPU) can do
 inpainting, while llama.cpp stays uninitialized and translation must use a
 remote provider. The container needs --device /dev/dri to see the iGPU.
+
+The server installs its SIGTERM and SIGINT handlers before it starts the ML
+runtime, so `docker stop` reaches it while the first-start package download is
+still running. A stop signal ends the listener, closes open /events streams,
+asks every running pipeline task to stop (its `pipeline-task` child is killed
+after three seconds), and lets open connections finish for up to five seconds.
+The two timeouts keep the whole stop inside the ten seconds `docker stop`
+waits before it sends SIGKILL. Exit status is 0.
 
 The three modes are:
 

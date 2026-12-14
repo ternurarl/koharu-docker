@@ -8,9 +8,8 @@ use std::{
 use anyhow::Context as _;
 use bytes::Bytes;
 use fs4::FileExt;
-use parking_lot::RwLock;
+use parking_lot::{Mutex, RwLock};
 use tempfile::TempDir;
-use tokio::sync::Mutex;
 
 use crate::{
     BlobId, Blobs, DocumentId, Error, Result, Revision,
@@ -165,6 +164,11 @@ impl Session {
 
     /// Publishes all missing blob contents and then the complete state. The
     /// returned state has a durable blob scope and drops pending byte owners.
+    ///
+    /// The writer lock is taken on the thread that writes, not by the future.
+    /// Dropping this future cancels the wait, and the write then has to finish
+    /// under the lock it already holds; a lock the future owned would be
+    /// released by the drop and let a second writer pick the same slot.
     #[tracing::instrument(level = "info", skip_all, fields(document = %state.document, revision = %state.revision))]
     pub async fn save(&self, state: &State) -> Result<State> {
         if state.document != self.document_id() {
@@ -177,65 +181,56 @@ impl Session {
             return Err(Error::invalid("state blobs belong to another session"));
         }
 
-        let _writer = self.inner.writer.lock().await;
-        let current = self.inner.head.read().clone();
-        if state.revision <= current.stored.revision {
-            return Err(Error::RevisionConflict {
-                current: current.stored.revision,
-                proposed: state.revision,
-            });
-        }
-
-        let root = self.inner.root.clone();
-        let store = self.inner.blobs.clone();
-        let blobs = state.blobs.clone();
-        let document = state.document;
-        let revision = state.revision;
-        let payload = state.payload.clone();
-        let slot = current.slot.other();
-        let stored = tokio::task::spawn_blocking(move || {
-            store.persist(&blobs)?;
+        let inner = self.inner.clone();
+        let state = state.clone();
+        tokio::task::spawn_blocking(move || {
+            let _writer = inner.writer.lock();
+            let current = inner.head.read().clone();
+            if state.revision <= current.stored.revision {
+                return Err(Error::RevisionConflict {
+                    current: current.stored.revision,
+                    proposed: state.revision,
+                });
+            }
+            let slot = current.slot.other();
+            inner.blobs.persist(&state.blobs)?;
             let stored = StoredState {
-                document,
-                revision,
-                blobs: blobs.ids().collect(),
-                payload: payload.to_vec(),
+                document: state.document,
+                revision: state.revision,
+                blobs: state.blobs.ids().collect(),
+                payload: state.payload.to_vec(),
             };
-            format::save(&root, slot, &stored)?;
-            Ok::<_, Error>(stored)
+            format::save(&inner.root, slot, &stored)?;
+            inner.head.write().clone_from(&Head {
+                slot,
+                stored: Arc::new(stored),
+            });
+            let durable = inner
+                .blobs
+                .scope(state.blobs.ids().collect(), BTreeMap::new())?;
+            Ok::<_, Error>(State {
+                document: state.document,
+                revision: state.revision,
+                payload: state.payload.clone(),
+                blobs: durable,
+            })
         })
         .await
-        .context("project save task failed")??;
-
-        self.inner.head.write().clone_from(&Head {
-            slot,
-            stored: Arc::new(stored),
-        });
-        let durable = self
-            .inner
-            .blobs
-            .scope(state.blobs.ids().collect(), BTreeMap::new())?;
-        Ok(State {
-            document,
-            revision,
-            payload: state.payload.clone(),
-            blobs: durable,
-        })
+        .context("project save task failed")?
     }
 
     #[tracing::instrument(level = "info", skip_all)]
     pub async fn collect_garbage(&self) -> Result<GcReport> {
-        let _writer = self.inner.writer.lock().await;
-        let root = self.inner.root.clone();
-        let store = self.inner.blobs.clone();
+        let inner = self.inner.clone();
         tokio::task::spawn_blocking(move || {
+            let _writer = inner.writer.lock();
             let mut saved = BTreeSet::new();
             for slot in [Slot::A, Slot::B] {
-                if let Ok(Some(state)) = format::load(&root, slot) {
+                if let Ok(Some(state)) = format::load(&inner.root, slot) {
                     saved.extend(state.blobs);
                 }
             }
-            let (blobs, bytes) = store.collect(saved)?;
+            let (blobs, bytes) = inner.blobs.collect(saved)?;
             Ok::<_, Error>(GcReport { blobs, bytes })
         })
         .await
@@ -250,10 +245,12 @@ fn create_project(
     temporary: Option<TempDir>,
 ) -> Result<Session> {
     fs::create_dir_all(root.join("blobs"))?;
+    // The lock comes before the slot check: two callers that both find the
+    // directory empty must not both go on to write slot A.
+    let lock = lock_project(&root)?;
     if format::path(&root, Slot::A).try_exists()? || format::path(&root, Slot::B).try_exists()? {
         return Err(Error::invalid("project already contains a state"));
     }
-    let lock = lock_project(&root)?;
     let stored = StoredState {
         document,
         revision: Revision::ZERO,

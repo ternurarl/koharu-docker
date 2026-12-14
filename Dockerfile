@@ -3,6 +3,7 @@
 # no GTK/CEF/WebKit/frontend is required at build or run time.
 #
 #   docker build -t koharu-headless .
+#   docker buildx build --platform linux/amd64,linux/arm64 -t koharu-headless .
 #   docker run --rm -p 4000:4000 \
 #     --security-opt seccomp=unconfined \
 #     --device /dev/dri \
@@ -71,10 +72,12 @@ COPY . .
 # target-cpu=x86-64-v3 is the baseline every supported x86-64 host CPU meets
 # (AVX2, BMI2, FMA) and it is what Torch's own x86-64 wheels assume, so the
 # compiler's autovectorized Rust code matches the SIMD width the native
-# operators already use. Override it for a narrower target: --build-arg
-# RUSTFLAGS="-C target-cpu=x86-64".
-ARG RUSTFLAGS="-C target-cpu=x86-64-v3"
-ENV RUSTFLAGS=${RUSTFLAGS}
+# operators already use. It is an x86 instruction set, so the default applies
+# only to linux/amd64; TARGETARCH is empty when BuildKit is off, and then the
+# build architecture decides. Override it for a narrower x86 target:
+# --build-arg RUSTFLAGS="-C target-cpu=x86-64".
+ARG TARGETARCH
+ARG RUSTFLAGS
 
 # Concurrent rustc jobs. Unset keeps cargo's default (one per core), which is
 # what a build host with memory to spare wants; a host that would swap passes a
@@ -92,7 +95,10 @@ ARG CARGO_BUILD_JOBS
 RUN --mount=type=cache,target=/root/.cache/koharu \
     --mount=type=cache,target=/opt/cargo/registry \
     --mount=type=cache,target=/app/target \
-    cargo build -p koharu --release --locked --no-default-features --features headless \
+    arch="${TARGETARCH:-$(dpkg --print-architecture)}" \
+    && case "$arch" in amd64) default_flags="-C target-cpu=x86-64-v3" ;; *) default_flags="" ;; esac \
+    && export RUSTFLAGS="${RUSTFLAGS:-$default_flags}" \
+    && cargo build -p koharu --release --locked --no-default-features --features headless \
         ${CARGO_BUILD_JOBS:+-j ${CARGO_BUILD_JOBS}} \
     && cargo build -p koharu-pipeline --release --locked --bin pipeline-task \
         ${CARGO_BUILD_JOBS:+-j ${CARGO_BUILD_JOBS}} \
@@ -109,13 +115,19 @@ RUN apt-get update \
         mesa-vulkan-drivers libvulkan1 libjemalloc2 \
     && rm -rf /var/lib/apt/lists/* \
     && useradd --create-home --shell /bin/bash koharu \
-    && install -d -o koharu -g koharu -m 755 /home/koharu/.local/share/Koharu
+    && install -d -o koharu -g koharu -m 755 /home/koharu/.local/share/Koharu \
+    && jemalloc="$(ls -1 /usr/lib/*-linux-gnu/libjemalloc.so.2 2>/dev/null | head -n 1)" \
+    && test -f "$jemalloc" \
+    && ln -s "$jemalloc" /usr/local/lib/libjemalloc.so.2
 
 COPY --from=builder /out/koharu /usr/local/bin/koharu
 COPY --from=builder /out/pipeline-task /usr/local/bin/pipeline-task
 
-# jemalloc and the OpenMP wait policy are explained in the header comment.
-ENV LD_PRELOAD=/usr/lib/x86_64-linux-gnu/libjemalloc.so.2 \
+# jemalloc and the OpenMP wait policy are explained in the header comment. The
+# package installs the library under the build architecture's multiarch
+# directory (/usr/lib/x86_64-linux-gnu on amd64, /usr/lib/aarch64-linux-gnu on
+# arm64), so the build links that library to one path this variable can name.
+ENV LD_PRELOAD=/usr/local/lib/libjemalloc.so.2 \
     OMP_PROC_BIND=CLOSE \
     OMP_WAIT_POLICY=PASSIVE
 

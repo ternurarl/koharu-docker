@@ -870,6 +870,7 @@ impl State {
         state.revision = revision;
         let page_order_epoch = stored.page_order_epoch;
         state.project_components = Arc::new(load_components(stored.project_components)?);
+        let mut epochs = Vec::with_capacity(stored.pages.len());
         for page in stored.pages {
             let mut entities = page.entities.into_iter();
             let root = entities
@@ -896,9 +897,8 @@ impl State {
                     load_components(entity.components)?,
                 )?;
             }
-            state.page_mut(page.id)?.epoch = page.epoch;
+            epochs.push((page.id, page.epoch));
         }
-        state.page_order_epoch = page_order_epoch;
         for relation in stored.relations {
             state.insert_relation(relation.id, relation.value)?;
             Arc::make_mut(
@@ -909,6 +909,16 @@ impl State {
             )
             .components = load_components(relation.components)?;
         }
+        // Inserting pages, entities, and relations bumps the epoch of every
+        // page they touch. The recorded epochs are the ones the observations
+        // of a patch against this scene were taken with, so they are restored
+        // last: a page that already carries relations has to come back with
+        // the epoch it was saved with, or a task that re-runs a stage on it
+        // conflicts with a change it made itself.
+        for (page, epoch) in epochs {
+            state.page_mut(page)?.epoch = epoch;
+        }
+        state.page_order_epoch = page_order_epoch;
         state.validate()?;
         Ok(state)
     }
