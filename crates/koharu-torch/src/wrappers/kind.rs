@@ -156,7 +156,7 @@ unsafe impl Element for half::f16 {
 }
 
 unsafe impl Element for half::bf16 {
-    const KIND: Kind = Kind::Half;
+    const KIND: Kind = Kind::BFloat16;
     const ZERO: Self = half::bf16::ZERO;
 }
 
@@ -173,4 +173,19 @@ unsafe impl Element for f64 {
 unsafe impl Element for bool {
     const KIND: Kind = Kind::Bool;
     const ZERO: Self = false;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bf16_element_maps_to_bfloat16_kind() {
+        assert_eq!(<half::bf16 as Element>::KIND, Kind::BFloat16);
+        assert_eq!(
+            <half::bf16 as Element>::KIND.elt_size_in_bytes(),
+            std::mem::size_of::<half::bf16>()
+        );
+        assert_eq!(<half::f16 as Element>::KIND, Kind::Half);
+    }
 }

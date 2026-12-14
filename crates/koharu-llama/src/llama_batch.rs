@@ -9,6 +9,8 @@ use std::marker::PhantomData;
 pub struct LlamaBatch<'a> {
     /// The number of tokens the batch was allocated with. they are safe to write to - but not necessarily read from as they are not necessarily initialized
     allocated: usize,
+    /// The maximum number of sequence IDs per token allocated in this batch.
+    n_seq_max: usize,
     /// The logits that are initialized. Used by [`LlamaContext`] to ensure that only initialized logits are accessed.
     pub(crate) initialized_logits: Vec<i32>,
     #[allow(clippy::doc_markdown)]
@@ -23,6 +25,14 @@ pub enum BatchAddError {
     /// There was not enough space in the batch to add the token.
     #[error("Insufficient Space of {0}")]
     InsufficientSpace(usize),
+    /// More sequence IDs were provided than the batch was allocated to hold per token.
+    #[error("Too many sequence IDs: {provided} exceeds n_seq_max {max}")]
+    TooManySeqIds {
+        /// Number of sequence IDs provided.
+        provided: usize,
+        /// Maximum number of sequence IDs per token allocated in this batch.
+        max: usize,
+    },
     /// Empty buffer is provided for [`LlamaBatch::get_one`]
     #[error("Empty buffer")]
     EmptyBuffer,
@@ -58,6 +68,12 @@ impl<'a> LlamaBatch<'a> {
             < usize::try_from(self.n_tokens() + 1).expect("cannot fit n_tokens into a usize")
         {
             return Err(BatchAddError::InsufficientSpace(self.allocated));
+        }
+        if seq_ids.len() > self.n_seq_max {
+            return Err(BatchAddError::TooManySeqIds {
+                provided: seq_ids.len(),
+                max: self.n_seq_max,
+            });
         }
         let offset = self.llama_batch.n_tokens;
         let offset_usize = usize::try_from(offset).expect("cannot fit n_tokens into a usize");
@@ -146,10 +162,12 @@ impl<'a> LlamaBatch<'a> {
     #[must_use]
     pub fn new(n_tokens: usize, n_seq_max: i32) -> Self {
         let n_tokens_i32 = i32::try_from(n_tokens).expect("cannot fit n_tokens into a i32");
+        let n_seq_max_usize = usize::try_from(n_seq_max).expect("n_seq_max must be non-negative");
         let batch = unsafe { llama_batch_init(n_tokens_i32, 0, n_seq_max) };
 
         LlamaBatch {
             allocated: n_tokens,
+            n_seq_max: n_seq_max_usize,
             initialized_logits: vec![],
             llama_batch: batch,
             phantom: PhantomData,
@@ -182,6 +200,7 @@ impl<'a> LlamaBatch<'a> {
         };
         let batch = Self {
             allocated: 0,
+            n_seq_max: 0,
             initialized_logits: vec![
                 (tokens.len() - 1)
                     .try_into()
@@ -218,5 +237,33 @@ impl<'a> Drop for LlamaBatch<'a> {
                 llama_batch_free(self.llama_batch);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn add_rejects_seq_ids_exceeding_n_seq_max() {
+        let mut batch = LlamaBatch {
+            allocated: 2,
+            n_seq_max: 1,
+            initialized_logits: Vec::new(),
+            llama_batch: unsafe { std::mem::zeroed() },
+            phantom: PhantomData,
+        };
+
+        let result = batch.add(LlamaToken(42), 0, &[0, 1], false);
+        assert_eq!(
+            result,
+            Err(BatchAddError::TooManySeqIds {
+                provided: 2,
+                max: 1,
+            })
+        );
+        assert_eq!(batch.n_tokens(), 0);
+        // Prevent Drop from calling native llama_batch_free on the synthetic zeroed struct.
+        batch.allocated = 0;
     }
 }

@@ -336,6 +336,11 @@ async fn fetch_range(
     .await
     .context("download range request timed out")??
     .error_for_status()?;
+    ensure!(
+        response.status() == StatusCode::PARTIAL_CONTENT,
+        "download range returned status {}, expected 206 Partial Content",
+        response.status()
+    );
     let expected = format!("bytes {}-{}/{}", chunk.start, chunk.end, total);
     let actual = response
         .headers()
@@ -351,21 +356,42 @@ async fn fetch_range(
         .open(destination)
         .await?;
     file.seek(std::io::SeekFrom::Start(chunk.start)).await?;
+    write_range_stream(file, chunk.len(), read_timeout, response.bytes_stream()).await
+}
+
+async fn write_range_stream<S, B, E>(
+    file: tokio::fs::File,
+    expected_len: u64,
+    read_timeout: Duration,
+    mut body: S,
+) -> Result<()>
+where
+    S: futures::Stream<Item = std::result::Result<B, E>> + Unpin,
+    B: AsRef<[u8]>,
+    E: std::error::Error + Send + Sync + 'static,
+{
     let mut file = BufWriter::with_capacity(WRITE_BUFFER_SIZE, file);
-    let mut body = response.bytes_stream();
-    let mut received = 0;
+    let mut received: u64 = 0;
     while let Some(bytes) = tokio::time::timeout(read_timeout, body.next())
         .await
         .context("download range read timed out")?
     {
         let bytes = bytes?;
-        received += bytes.len() as u64;
-        file.write_all(&bytes).await?;
+        let data = bytes.as_ref();
+        let next_received = received
+            .checked_add(data.len() as u64)
+            .context("download range byte count overflowed")?;
+        ensure!(
+            next_received <= expected_len,
+            "download range exceeded expected {expected_len} bytes (received {next_received})"
+        );
+        file.write_all(data).await?;
+        received = next_received;
     }
     file.flush().await?;
     ensure!(
-        received == chunk.len(),
-        "download range ended after {received} bytes"
+        received == expected_len,
+        "download range ended after {received} of {expected_len} bytes"
     );
     Ok(())
 }
@@ -437,4 +463,62 @@ fn retryable(error: &anyhow::Error) -> bool {
         .find_map(|cause| cause.downcast_ref::<reqwest::Error>())
         .map(|error| error.is_body() || error.is_decode())
         .unwrap_or(true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn range_writer_rejects_oversized_body_before_overwriting_adjacent_chunk() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("range.bin");
+        tokio::fs::write(&path, [0xAAu8; 16]).await.unwrap();
+
+        let mut file = tokio::fs::OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .await
+            .unwrap();
+        file.seek(std::io::SeekFrom::Start(0)).await.unwrap();
+
+        let oversized = stream::iter([
+            Ok::<_, std::io::Error>(vec![0x11u8; 6]),
+            Ok::<_, std::io::Error>(vec![0x22u8; 6]),
+        ]);
+        let err = write_range_stream(file, 8, Duration::from_secs(5), oversized)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("exceeded expected 8 bytes"));
+
+        let contents = tokio::fs::read(&path).await.unwrap();
+        assert_eq!(&contents[8..16], &[0xAAu8; 8]);
+    }
+
+    #[tokio::test]
+    async fn range_writer_accepts_exact_chunk_length() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("range_ok.bin");
+        tokio::fs::write(&path, [0xAAu8; 16]).await.unwrap();
+
+        let mut file = tokio::fs::OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .await
+            .unwrap();
+        file.seek(std::io::SeekFrom::Start(0)).await.unwrap();
+
+        let exact = stream::iter([
+            Ok::<_, std::io::Error>(vec![0x11u8; 5]),
+            Ok::<_, std::io::Error>(vec![0x22u8; 3]),
+        ]);
+        write_range_stream(file, 8, Duration::from_secs(5), exact)
+            .await
+            .unwrap();
+
+        let contents = tokio::fs::read(&path).await.unwrap();
+        assert_eq!(&contents[0..5], &[0x11u8; 5]);
+        assert_eq!(&contents[5..8], &[0x22u8; 3]);
+        assert_eq!(&contents[8..16], &[0xAAu8; 8]);
+    }
 }

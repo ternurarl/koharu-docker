@@ -112,8 +112,13 @@ impl Package for Torch {
     }
 }
 
-impl DiscoverablePackage for Torch {
-    fn discover(hardware: &Hardware, preference: DevicePreference) -> Option<Self> {
+impl Torch {
+    fn discover_for_target(
+        os: &str,
+        arch: &str,
+        hardware: &Hardware,
+        preference: DevicePreference,
+    ) -> Option<Self> {
         // The CPU build is the only one with MKL, oneDNN and OpenMP; the
         // accelerator builds turn all three off, so a caller that runs on the
         // CPU must get it even on a host that has a GPU.
@@ -123,13 +128,14 @@ impl DiscoverablePackage for Torch {
         if hardware.supports_metal() {
             return Some(Self::Cpu);
         }
-        if cfg!(all(target_os = "linux", target_arch = "aarch64")) {
-            return hardware.supports_cuda().then_some(Self::Cuda);
+        if os == "linux" && arch == "aarch64" {
+            if hardware.supports_cuda() {
+                return Some(Self::Cuda);
+            }
+            tracing::warn!("no supported Torch accelerator was discovered; using CPU");
+            return Some(Self::Cpu);
         }
-        if !cfg!(any(
-            all(target_os = "windows", target_arch = "x86_64"),
-            all(target_os = "linux", target_arch = "x86_64")
-        )) {
+        if !matches!((os, arch), ("windows", "x86_64") | ("linux", "x86_64")) {
             return None;
         }
         if hardware.supports_cuda() {
@@ -140,6 +146,17 @@ impl DiscoverablePackage for Torch {
         }
         tracing::warn!("no supported Torch accelerator was discovered; using CPU");
         Some(Self::Cpu)
+    }
+}
+
+impl DiscoverablePackage for Torch {
+    fn discover(hardware: &Hardware, preference: DevicePreference) -> Option<Self> {
+        Self::discover_for_target(
+            std::env::consts::OS,
+            std::env::consts::ARCH,
+            hardware,
+            preference,
+        )
     }
 }
 
@@ -173,5 +190,37 @@ impl RuntimePackage for Torch {
             loader::load(directory.join(library), false)?;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Device;
+
+    #[test]
+    fn linux_aarch64_without_cuda_falls_back_to_cpu() {
+        let cpu_only = Hardware::default();
+        assert_eq!(
+            Torch::discover_for_target("linux", "aarch64", &cpu_only, DevicePreference::Any),
+            Some(Torch::Cpu)
+        );
+    }
+
+    #[test]
+    fn linux_aarch64_with_cuda_selects_cuda_for_any_and_cpu_for_cpu() {
+        let cuda_hw = Hardware {
+            devices: vec![Device::cuda(0)],
+            candidates: vec![0],
+            selected: Some(0),
+        };
+        assert_eq!(
+            Torch::discover_for_target("linux", "aarch64", &cuda_hw, DevicePreference::Any),
+            Some(Torch::Cuda)
+        );
+        assert_eq!(
+            Torch::discover_for_target("linux", "aarch64", &cuda_hw, DevicePreference::Cpu),
+            Some(Torch::Cpu)
+        );
     }
 }

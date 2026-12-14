@@ -43,6 +43,9 @@ pub fn color_segment(
     if final_colors == 0 || !(1..32).contains(&sel_size) {
         return Err(Error::Invalid("the colour segmentation is out of range"));
     }
+    if image.width() == 0 || image.height() == 0 {
+        return Err(Error::Invalid("the image is empty"));
+    }
     let (Ok(max_distance), Ok(max_colors)) =
         (i32::try_from(max_distance), i32::try_from(max_colors))
     else {
@@ -55,7 +58,7 @@ pub fn color_segment(
     let (width, height) = (image.width() as usize, image.height() as usize);
 
     let table = octcube_table(&colors);
-    let mut counts = [0u32; COLORMAP_SIZE];
+    let mut counts = [0u64; COLORMAP_SIZE];
     let mut indices: Vec<u8> = pixels
         .iter()
         .map(|&rgb| {
@@ -171,8 +174,8 @@ fn try_cluster(image: &RgbImage, max_distance: i32, max_colors: i32) -> Option<V
     let limit = COLORMAP_SIZE.min(max_colors.max(0) as usize);
     let max_distance2 = max_distance.wrapping_mul(max_distance);
     let mut seeds: Vec<[i32; 3]> = Vec::new();
-    let mut sums: Vec<[i32; 3]> = Vec::new();
-    let mut counts: Vec<i32> = Vec::new();
+    let mut sums: Vec<[u64; 3]> = Vec::new();
+    let mut counts: Vec<u64> = Vec::new();
     for pixel in image.pixels() {
         let rgb = pixel.0.map(i32::from);
         let found = seeds.iter().position(|seed| {
@@ -185,12 +188,12 @@ fn try_cluster(image: &RgbImage, max_distance: i32, max_colors: i32) -> Option<V
             Some(index) => {
                 counts[index] += 1;
                 for channel in 0..3 {
-                    sums[index][channel] += rgb[channel];
+                    sums[index][channel] += u64::from(pixel.0[channel]);
                 }
             }
             None if seeds.len() < limit => {
                 seeds.push(rgb);
-                sums.push(rgb);
+                sums.push(pixel.0.map(u64::from));
                 counts.push(1);
             }
             None => return None,
@@ -218,6 +221,9 @@ fn octcube([r, g, b]: [u8; 3]) -> usize {
 /// nearest colour to its centre, with black and white taken by colours
 /// close enough to them.
 fn octcube_table(colors: &[[u8; 3]]) -> Vec<u8> {
+    if colors.is_empty() {
+        return vec![0; 1 << 12];
+    }
     let mut table: Vec<u8> = (0..1 << 12)
         .map(|cube: usize| {
             let center = [2, 1, 0].map(|offset| {

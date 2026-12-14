@@ -192,14 +192,36 @@ unsafe extern "C" fn graph_trampoline(
     .unwrap_or(false)
 }
 
+fn update_callback<T: ?Sized>(
+    slot: &RwLock<Option<Arc<T>>>,
+    next: Option<Arc<T>>,
+    register: impl FnOnce(),
+) -> Result<()> {
+    let previous = configure_native(|| match next {
+        Some(callback) => {
+            let previous = slot
+                .write()
+                .unwrap_or_else(|poison| poison.into_inner())
+                .replace(callback);
+            register();
+            previous
+        }
+        None => {
+            register();
+            slot.write()
+                .unwrap_or_else(|poison| poison.into_inner())
+                .take()
+        }
+    })?;
+    drop(previous);
+    Ok(())
+}
+
 /// Replaces the process-wide native log callback.
 pub fn set_log_callback(callback: impl Fn(LogMessage) + Send + Sync + 'static) -> Result<()> {
     let callback: Arc<LogCallback> = Arc::new(callback);
-    configure_native(|| {
-        *log_slot()
-            .write()
-            .unwrap_or_else(|poison| poison.into_inner()) = Some(callback);
-        unsafe { sys::sd_set_log_callback(Some(log_trampoline), std::ptr::null_mut()) };
+    update_callback(log_slot(), Some(callback), || unsafe {
+        sys::sd_set_log_callback(Some(log_trampoline), std::ptr::null_mut());
     })
 }
 
@@ -220,32 +242,23 @@ pub fn send_logs_to_tracing() -> Result<()> {
 
 /// Removes the process-wide native log callback.
 pub fn clear_log_callback() -> Result<()> {
-    configure_native(|| {
-        unsafe { sys::sd_set_log_callback(None, std::ptr::null_mut()) };
-        *log_slot()
-            .write()
-            .unwrap_or_else(|poison| poison.into_inner()) = None;
+    update_callback(log_slot(), None, || unsafe {
+        sys::sd_set_log_callback(None, std::ptr::null_mut());
     })
 }
 
 /// Replaces the process-wide native progress callback.
 pub fn set_progress_callback(callback: impl Fn(Progress) + Send + Sync + 'static) -> Result<()> {
     let callback: Arc<ProgressCallback> = Arc::new(callback);
-    configure_native(|| {
-        *progress_slot()
-            .write()
-            .unwrap_or_else(|poison| poison.into_inner()) = Some(callback);
-        unsafe { sys::sd_set_progress_callback(Some(progress_trampoline), std::ptr::null_mut()) };
+    update_callback(progress_slot(), Some(callback), || unsafe {
+        sys::sd_set_progress_callback(Some(progress_trampoline), std::ptr::null_mut());
     })
 }
 
 /// Removes the process-wide native progress callback.
 pub fn clear_progress_callback() -> Result<()> {
-    configure_native(|| {
-        unsafe { sys::sd_set_progress_callback(None, std::ptr::null_mut()) };
-        *progress_slot()
-            .write()
-            .unwrap_or_else(|poison| poison.into_inner()) = None;
+    update_callback(progress_slot(), None, || unsafe {
+        sys::sd_set_progress_callback(None, std::ptr::null_mut());
     })
 }
 
@@ -258,39 +271,29 @@ where
         return Err(Error::InvalidPreviewInterval);
     }
     let callback: Arc<PreviewCallback> = Arc::new(callback);
-    configure_native(|| {
-        *preview_slot()
-            .write()
-            .unwrap_or_else(|poison| poison.into_inner()) = Some(callback);
-        unsafe {
-            sys::sd_set_preview_callback(
-                Some(preview_trampoline),
-                options.mode.as_raw(),
-                options.interval,
-                options.denoised,
-                options.noisy,
-                std::ptr::null_mut(),
-            );
-        }
+    update_callback(preview_slot(), Some(callback), || unsafe {
+        sys::sd_set_preview_callback(
+            Some(preview_trampoline),
+            options.mode.as_raw(),
+            options.interval,
+            options.denoised,
+            options.noisy,
+            std::ptr::null_mut(),
+        );
     })
 }
 
 /// Disables native previews and removes the callback.
 pub fn clear_preview_callback() -> Result<()> {
-    configure_native(|| {
-        unsafe {
-            sys::sd_set_preview_callback(
-                None,
-                sys::PREVIEW_NONE,
-                1,
-                true,
-                false,
-                std::ptr::null_mut(),
-            );
-        }
-        *preview_slot()
-            .write()
-            .unwrap_or_else(|poison| poison.into_inner()) = None;
+    update_callback(preview_slot(), None, || unsafe {
+        sys::sd_set_preview_callback(
+            None,
+            sys::PREVIEW_NONE,
+            1,
+            true,
+            false,
+            std::ptr::null_mut(),
+        );
     })
 }
 
@@ -304,22 +307,52 @@ where
     F: for<'a> Fn(GraphEvaluation<'a>) -> bool + Send + Sync + 'static,
 {
     let callback: Arc<GraphCallback> = Arc::new(callback);
-    configure_native(|| {
-        *graph_slot()
-            .write()
-            .unwrap_or_else(|poison| poison.into_inner()) = Some(callback);
-        unsafe {
-            sys::sd_set_backend_eval_callback(Some(graph_trampoline), std::ptr::null_mut());
-        }
+    update_callback(graph_slot(), Some(callback), || unsafe {
+        sys::sd_set_backend_eval_callback(Some(graph_trampoline), std::ptr::null_mut());
     })
 }
 
 /// Removes the process-wide backend graph-evaluation callback.
 pub fn clear_graph_evaluation_callback() -> Result<()> {
-    configure_native(|| {
-        unsafe { sys::sd_set_backend_eval_callback(None, std::ptr::null_mut()) };
-        *graph_slot()
-            .write()
-            .unwrap_or_else(|poison| poison.into_inner()) = None;
+    update_callback(graph_slot(), None, || unsafe {
+        sys::sd_set_backend_eval_callback(None, std::ptr::null_mut());
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use crate::ffi::NativeCall;
+
+    use super::*;
+
+    struct DropEntersNativeCall(Arc<AtomicBool>);
+
+    impl Drop for DropEntersNativeCall {
+        fn drop(&mut self) {
+            // Mirrors `CancelHandle` dropping the final `Arc<ContextInner>`,
+            // whose `Drop` acquires `NativeCall::enter()`.
+            let _call = NativeCall::enter();
+            self.0.store(true, Ordering::SeqCst);
+        }
+    }
+
+    #[test]
+    fn dropping_previous_callback_runs_outside_configure_native() {
+        let slot: RwLock<Option<Arc<ProgressCallback>>> = RwLock::new(None);
+        let dropped = Arc::new(AtomicBool::new(false));
+        let guard = DropEntersNativeCall(Arc::clone(&dropped));
+
+        let first: Arc<ProgressCallback> = Arc::new(move |_progress| {
+            let _ = &guard;
+        });
+        update_callback(&slot, Some(first), || {}).unwrap();
+        assert!(!dropped.load(Ordering::SeqCst));
+
+        // Replacing or clearing must drop `guard` after `configure_native` exits,
+        // avoiding a permanent self-deadlock on `NativeCall::enter()`.
+        update_callback(&slot, None, || {}).unwrap();
+        assert!(dropped.load(Ordering::SeqCst));
+    }
 }

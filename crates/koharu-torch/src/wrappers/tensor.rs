@@ -347,8 +347,12 @@ impl Tensor {
     /// Copies `numel` elements from `self` to `dst`.
     pub fn f_copy_data_u8(&self, dst: &mut [u8], numel: usize) -> Result<(), TchError> {
         let elt_size_in_bytes = self.f_kind()?.elt_size_in_bytes();
-        if dst.len() < numel * elt_size_in_bytes {
-            return Err(TchError::Shape(format!("slice len < {numel}")));
+        let required_bytes = checked_byte_len(numel, elt_size_in_bytes)?;
+        if dst.len() < required_bytes {
+            return Err(TchError::Shape(format!(
+                "slice len {} < {required_bytes} bytes ({numel} elements)",
+                dst.len()
+            )));
         }
         unsafe_torch_err!(at_copy_data(
             self.c_tensor,
@@ -456,8 +460,9 @@ impl Tensor {
 
     /// Converts some byte data to a tensor with some specified kind and shape.
     pub fn f_from_data_size(data: &[u8], size: &[i64], kind: Kind) -> Result<Tensor, TchError> {
-        let data = data.as_ptr() as *const c_void;
         let elt_size_in_bytes = kind.elt_size_in_bytes();
+        validate_data_size(data.len(), size, kind)?;
+        let data = data.as_ptr() as *const c_void;
         let c_tensor = unsafe_torch_err!(at_tensor_of_data(
             data,
             size.as_ptr(),
@@ -781,6 +786,19 @@ fn autocast_set_enabled(b: bool) -> bool {
     unsafe_torch!(at_autocast_set_enabled(i32::from(b)) != 0)
 }
 
+struct AutocastGuard {
+    prev: bool,
+}
+
+impl Drop for AutocastGuard {
+    fn drop(&mut self) {
+        if autocast_decrement_nesting() == 0 {
+            autocast_clear_cache();
+        }
+        autocast_set_enabled(self.prev);
+    }
+}
+
 /// Runs a closure in mixed precision.
 pub fn autocast<T, F>(enabled: bool, f: F) -> T
 where
@@ -794,15 +812,9 @@ where
     let prev = autocast_is_enabled();
     autocast_set_enabled(enabled);
     autocast_increment_nesting();
+    let _guard = AutocastGuard { prev };
 
-    let result = f();
-
-    if autocast_decrement_nesting() == 0 {
-        autocast_clear_cache();
-    }
-    autocast_set_enabled(prev);
-
-    result
+    f()
 }
 
 fn grad_set_enabled(b: bool) -> bool {
@@ -814,10 +826,8 @@ pub fn no_grad<T, F>(f: F) -> T
 where
     F: FnOnce() -> T,
 {
-    let prev = grad_set_enabled(false);
-    let result = f();
-    let _false = grad_set_enabled(prev);
-    result
+    let _guard = no_grad_guard();
+    f()
 }
 
 /// Runs a closure explicitly keeping track of gradients, this could be
@@ -826,10 +836,10 @@ pub fn with_grad<T, F>(f: F) -> T
 where
     F: FnOnce() -> T,
 {
-    let prev = grad_set_enabled(true);
-    let result = f();
-    let _false = grad_set_enabled(prev);
-    result
+    let _guard = NoGradGuard {
+        enabled: grad_set_enabled(true),
+    };
+    f()
 }
 
 /// A RAII guard that prevents gradient tracking until deallocated.
@@ -883,5 +893,64 @@ impl Reduction {
             Reduction::Sum => 2,
             Reduction::Other(i) => i,
         }
+    }
+}
+
+fn checked_byte_len(numel: usize, elt_size_in_bytes: usize) -> Result<usize, TchError> {
+    numel.checked_mul(elt_size_in_bytes).ok_or_else(|| {
+        TchError::Shape(format!(
+            "byte length overflow for {numel} elements of size {elt_size_in_bytes}"
+        ))
+    })
+}
+
+fn validate_data_size(data_len: usize, size: &[i64], kind: Kind) -> Result<(), TchError> {
+    let mut numel: usize = 1;
+    for &dim in size {
+        let dim = usize::try_from(dim).map_err(|_| {
+            TchError::Shape(format!(
+                "negative or out-of-range dimension {dim} in {size:?}"
+            ))
+        })?;
+        numel = numel
+            .checked_mul(dim)
+            .ok_or_else(|| TchError::Shape(format!("tensor shape overflow: {size:?}")))?;
+    }
+    let required_bytes = checked_byte_len(numel, kind.elt_size_in_bytes())?;
+    if data_len < required_bytes {
+        return Err(TchError::Shape(format!(
+            "data len {data_len} < required {required_bytes} bytes for shape {size:?} and kind {kind:?}"
+        )));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn f_from_data_size_rejects_negative_overflow_and_truncated_data() {
+        assert!(Tensor::f_from_data_size(&[0; 16], &[-1, 4], Kind::Float).is_err());
+        assert!(Tensor::f_from_data_size(&[0; 16], &[0, -1], Kind::Float).is_err());
+        assert!(Tensor::f_from_data_size(&[0; 16], &[i64::MAX, 2], Kind::Uint8).is_err());
+        assert!(Tensor::f_from_data_size(&[0; 16], &[i64::MAX / 2, 2], Kind::Float).is_err());
+        assert!(Tensor::f_from_data_size(&[0; 15], &[2, 2], Kind::Float).is_err());
+        assert!(Tensor::f_from_data_size(&[], &[], Kind::Float).is_err());
+    }
+
+    #[test]
+    fn validate_data_size_accepts_valid_shapes() {
+        assert!(validate_data_size(16, &[2, 2], Kind::Float).is_ok());
+        assert!(validate_data_size(20, &[2, 2], Kind::Float).is_ok());
+        assert!(validate_data_size(4, &[], Kind::Float).is_ok());
+        assert!(validate_data_size(0, &[0, 5], Kind::Float).is_ok());
+    }
+
+    #[test]
+    fn checked_byte_len_detects_overflow() {
+        assert_eq!(checked_byte_len(10, 4).unwrap(), 40);
+        assert!(checked_byte_len(usize::MAX / 2 + 1, 2).is_err());
+        assert!(checked_byte_len(usize::MAX, 4).is_err());
     }
 }
