@@ -10,7 +10,21 @@
 
 use anyhow::Result;
 
-use super::model::{CHECKPOINT_RESOLUTION, RESOLUTION_MULTIPLE};
+use super::model::{CHECKPOINT_RESOLUTION, NUM_QUERIES, PATCH_SIZE, RESOLUTION_MULTIPLE};
+
+/// Smallest square side on the `RESOLUTION_MULTIPLE` grid that yields at least
+/// `NUM_QUERIES` (300) encoder tokens: 216 / 12 = 18 -> 18² = 324 >= 300.
+const MIN_SQUARE_SIDE: i64 = {
+    let mut side = RESOLUTION_MULTIPLE;
+    while (side / PATCH_SIZE) * (side / PATCH_SIZE) < NUM_QUERIES {
+        side += RESOLUTION_MULTIPLE;
+    }
+    side
+};
+
+/// Minimum pixel budget that can still produce at least `NUM_QUERIES` encoder
+/// tokens across every aspect ratio without exceeding the budget.
+const MIN_BUDGET_PIXELS: i64 = MIN_SQUARE_SIDE * MIN_SQUARE_SIDE;
 
 /// The environment variable this policy is read from.
 const ENV_VAR: &str = "KOHARU_LAYOUT_RESOLUTION";
@@ -91,18 +105,21 @@ impl ResolutionPolicy {
                 }
             }
         };
-        let on_grid = match policy {
+        let valid = match policy {
             Self::Checkpoint => true,
-            Self::Square(side) => side > 0 && side % RESOLUTION_MULTIPLE == 0,
+            Self::Square(side) => {
+                side > 0 && side % RESOLUTION_MULTIPLE == 0 && has_enough_tokens(side, side)
+            }
             Self::Fixed { height, width } => {
                 height > 0
                     && width > 0
                     && height % RESOLUTION_MULTIPLE == 0
                     && width % RESOLUTION_MULTIPLE == 0
+                    && has_enough_tokens(height, width)
             }
-            Self::Budget { pixels } => pixels > 0,
+            Self::Budget { pixels } => pixels >= MIN_BUDGET_PIXELS,
         };
-        if !on_grid {
+        if !valid {
             return Err(invalid(raw));
         }
         Ok(policy)
@@ -165,7 +182,23 @@ fn budget_target_size(pixels: i64, page_width: u32, page_height: u32) -> (i64, i
             break;
         }
     }
+    while !has_enough_tokens(height, width) {
+        // Guard against simultaneous downward rounding near `MIN_BUDGET_PIXELS`
+        // (e.g. 144×288 -> 144×312) so the encoder always has >= `NUM_QUERIES`
+        // tokens for `topk(300)`.
+        let grow_h = (height + RESOLUTION_MULTIPLE) * width;
+        let grow_w = height * (width + RESOLUTION_MULTIPLE);
+        if grow_h <= grow_w {
+            height += RESOLUTION_MULTIPLE;
+        } else {
+            width += RESOLUTION_MULTIPLE;
+        }
+    }
     (height, width)
+}
+
+fn has_enough_tokens(height: i64, width: i64) -> bool {
+    (height / PATCH_SIZE).saturating_mul(width / PATCH_SIZE) >= NUM_QUERIES
 }
 
 fn floor_to_multiple(value: f64) -> i64 {
@@ -187,9 +220,10 @@ fn number(raw: &str, text: &str) -> Result<i64> {
 fn invalid(raw: &str) -> anyhow::Error {
     anyhow::anyhow!(
         "invalid {ENV_VAR} value {raw:?}: expected `highres`, `balanced`, `fast`, \
-         a square side as a multiple of {RESOLUTION_MULTIPLE} (for example 1152), \
-         `widthxheight` with both sides multiples of {RESOLUTION_MULTIPLE} \
-         (for example 888x1488), `auto:<pixels>` with a positive pixel count, \
+         a square side >= {MIN_SQUARE_SIDE} as a multiple of {RESOLUTION_MULTIPLE} \
+         (for example 1152), `widthxheight` with both sides multiples of {RESOLUTION_MULTIPLE} \
+         producing at least {NUM_QUERIES} encoder tokens (for example 888x1488), \
+         `auto:<pixels>` with at least {MIN_BUDGET_PIXELS} pixels, \
          or an unset/empty value for the checkpoint's {CHECKPOINT_RESOLUTION}-pixel square"
     )
 }
@@ -293,5 +327,44 @@ mod tests {
         // 1080 is 24 × 45, so a multiple of 24 is accepted even though the
         // task's example list called it malformed.
         assert_eq!(policy("1080").target_size(1200, 1200), (1080, 1080));
+    }
+
+    #[test]
+    fn resolutions_below_topk_token_floor_are_rejected() {
+        for raw in [
+            "24",
+            "192",
+            "24x24",
+            "240x168",
+            "auto:1",
+            "auto:43200",
+            "auto:46655",
+        ] {
+            assert!(
+                ResolutionPolicy::parse(raw).is_err(),
+                "{raw:?} yields fewer than 300 encoder tokens and must be rejected"
+            );
+        }
+        assert_eq!(policy("216").target_size(1200, 1200), (216, 216));
+        assert_eq!(policy("240x192").target_size(1200, 1200), (192, 240));
+        let min_budget = policy("auto:46656");
+        for (w, h) in [
+            (1200, 1200),
+            (1200, 1987),
+            (1920, 1000),
+            (1000, 1920),
+            (3000, 1000),
+            (1000, 3000),
+        ] {
+            let (target_h, target_w) = min_budget.target_size(w, h);
+            assert!(
+                (target_h / 12) * (target_w / 12) >= 300,
+                "min budget on {w}x{h} gave {target_h}x{target_w}"
+            );
+            assert!(
+                target_h * target_w <= 46_656,
+                "min budget on {w}x{h} exceeded budget: {target_h}x{target_w}"
+            );
+        }
     }
 }

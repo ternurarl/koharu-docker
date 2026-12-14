@@ -155,8 +155,9 @@ impl TextRenderer {
             width: descriptor.width,
             height: descriptor.height,
         };
-        let bounds = if is_bubble_text {
-            inset(frame, descriptor.text_inset)
+        let bubble_inset = is_bubble_text.then(|| bubble_text_inset(descriptor.text_inset, frame));
+        let bounds = if let Some(effective_inset) = bubble_inset {
+            inset(frame, effective_inset)
         } else if descriptor.is_fit_region {
             let insetted = inset(frame, fit_text_inset(descriptor, frame));
             if insetted.width > 0.0 && insetted.height > 0.0 {
@@ -214,14 +215,15 @@ impl TextRenderer {
                 .with_max_width(bounds.width)
                 .with_max_height(bounds.height);
         }
-        if let Some(contour) = &descriptor.balloon_contour {
-            let [top, _, _, left] = descriptor.text_inset;
+        if let (Some(contour), Some(effective_inset)) = (&descriptor.balloon_contour, bubble_inset)
+        {
+            let [top, _, _, left] = effective_inset;
             let contour = contour.iter().map(|&(x, y)| (x - left, y - top)).collect();
             layout = layout.with_comic_balloon(
                 bounds.width,
                 bounds.height,
                 contour,
-                descriptor.text_inset.into_iter().fold(0.0, f32::max),
+                effective_inset.into_iter().fold(0.0, f32::max),
             );
         }
         if let Some(language) = &descriptor.language {
@@ -367,6 +369,30 @@ fn fit_text_inset(descriptor: &TextNodeDescriptor, frame: LayoutBox) -> [f32; 4]
         .map(|edge| (edge + bleed).clamp(0.0, cap))
 }
 
+fn bubble_text_inset(text_inset: [f32; 4], frame: LayoutBox) -> [f32; 4] {
+    let [top, right, bottom, left] = text_inset.map(|edge| edge.max(0.0));
+    let (top, bottom) = clamp_inset_pair(top, bottom, frame.height);
+    let (left, right) = clamp_inset_pair(left, right, frame.width);
+    [top, right, bottom, left]
+}
+
+fn clamp_inset_pair(start: f32, end: f32, extent: f32) -> (f32, f32) {
+    if extent <= 0.0 {
+        return (0.0, 0.0);
+    }
+    let total = start + end;
+    if total < extent {
+        return (start, end);
+    }
+    let scale = (extent * 0.5) / total;
+    let scaled = (start * scale, end * scale);
+    if extent - scaled.0 - scaled.1 > 0.0 {
+        scaled
+    } else {
+        (0.0, 0.0)
+    }
+}
+
 fn visible_char_count(text: &str) -> usize {
     text.chars()
         .filter(|character| !character.is_whitespace())
@@ -456,15 +482,8 @@ fn draw_layout(
             if !normalized_coords.is_empty() {
                 run = run.normalized_coords(normalized_coords);
             }
-            if let Some(angle) = font.synthetic_skew() {
-                let skew = Affine::skew(-(angle.to_radians().tan() as f64), 0.0);
-                run = run.glyph_transform(Some(if rotate {
-                    skew * Affine::rotate(std::f64::consts::FRAC_PI_2)
-                } else {
-                    skew
-                }));
-            } else if rotate {
-                run = run.glyph_transform(Some(Affine::rotate(std::f64::consts::FRAC_PI_2)));
+            if let Some(glyph_transform) = glyph_transform(font.synthetic_skew(), rotate) {
+                run = run.glyph_transform(Some(glyph_transform));
             }
             if font.synthetic_bold() {
                 run = run.font_embolden(FontEmbolden::new(Diagonal2::new(1.0, 1.0)));
@@ -483,6 +502,22 @@ fn draw_layout(
             }
             start = end;
         }
+    }
+}
+
+/// Builds Vello's `glyph_transform`, which operates in font Y-up coordinates
+/// before Vello's `[1, 0; 0, -1]` flip into screen Y-down space. A positive
+/// `tan(angle)` skew therefore shifts higher Y (the top of a glyph) to the
+/// right on screen, producing forward-leaning synthetic italics.
+fn glyph_transform(synthetic_skew: Option<f32>, rotate: bool) -> Option<Affine> {
+    match (synthetic_skew, rotate) {
+        (Some(angle), true) => {
+            let skew = Affine::skew(f64::from(angle.to_radians().tan()), 0.0);
+            Some(skew * Affine::rotate(std::f64::consts::FRAC_PI_2))
+        }
+        (Some(angle), false) => Some(Affine::skew(f64::from(angle.to_radians().tan()), 0.0)),
+        (None, true) => Some(Affine::rotate(std::f64::consts::FRAC_PI_2)),
+        (None, false) => None,
     }
 }
 
@@ -752,6 +787,54 @@ mod tests {
         assert!(
             (bleed - 6.0).abs() <= 0.01,
             "a normal stroke keeps its paint width, bled {bleed}"
+        );
+    }
+
+    #[tokio::test]
+    async fn small_bubbles_reduce_or_fallback_inset_instead_of_failing() {
+        let (family, fonts) = prepared_family().await;
+        for (width, height) in [(8.0, 8.0), (6.0, 24.0), (24.0, 6.0), (1.0, 1.0)] {
+            let descriptor = TextNodeDescriptor {
+                text: "Hi".to_owned(),
+                width,
+                height,
+                balloon_contour: Some(vec![
+                    (0.0, 0.0),
+                    (width, 0.0),
+                    (width, height),
+                    (0.0, height),
+                ]),
+                preferred_font: Some(family.clone()),
+                font_families: vec![family.clone()],
+                font_size: None,
+                auto_fit: true,
+                text_inset: [4.0; 4],
+                ..descriptor()
+            };
+            let node = TextRenderer::new()
+                .render_descriptor(&descriptor, &fonts)
+                .expect("small bubble renders without aborting page");
+            assert!(node.metadata.layout_bounds.width > 0.0);
+            assert!(node.metadata.layout_bounds.height > 0.0);
+        }
+    }
+
+    #[test]
+    fn synthetic_italic_leans_forward_in_vello_screen_space() {
+        let transform = glyph_transform(Some(14.0), false).expect("skew transform");
+        // Vello applies `[1, 0; 0, -1]` after `glyph_transform` to move from
+        // font Y-up space to screen Y-down space.
+        let y_flip = Affine::scale_non_uniform(1.0, -1.0);
+        let screen = y_flip * transform;
+        let top = screen * vello::kurbo::Point::new(0.0, 100.0);
+        let baseline = screen * vello::kurbo::Point::new(0.0, 0.0);
+        assert!(
+            top.y < baseline.y,
+            "font Y-up top must map above baseline on screen: {top:?} vs {baseline:?}"
+        );
+        assert!(
+            top.x > baseline.x + 20.0,
+            "forward synthetic italic must shift the glyph top to the right: {top:?} vs {baseline:?}"
         );
     }
 }

@@ -251,31 +251,11 @@ impl PPDocLayoutV3Model {
             .collect::<Vec<_>>();
         let encoder_outputs = self.encoder.forward(proj_feats, &x4_feat);
 
-        let mut sources = Vec::with_capacity(self.config.num_feature_levels);
-        for (level, source) in encoder_outputs.last_hidden_state.iter().enumerate() {
-            sources.push(self.decoder_input_proj[level].forward(source));
-        }
-        if self.config.num_feature_levels > sources.len() {
-            let base_len = sources.len();
-            sources.push(
-                self.decoder_input_proj[base_len].forward(
-                    encoder_outputs
-                        .last_hidden_state
-                        .last()
-                        .expect("encoder output"),
-                ),
-            );
-            for idx in base_len + 1..self.config.num_feature_levels {
-                sources.push(
-                    self.decoder_input_proj[idx].forward(
-                        encoder_outputs
-                            .last_hidden_state
-                            .last()
-                            .expect("encoder output"),
-                    ),
-                );
-            }
-        }
+        let sources = build_decoder_sources(
+            &self.decoder_input_proj,
+            &encoder_outputs.last_hidden_state,
+            self.config.num_feature_levels,
+        );
 
         let mut source_flatten = Vec::with_capacity(sources.len());
         let mut spatial_shapes = Vec::with_capacity(sources.len());
@@ -1061,12 +1041,13 @@ impl PPDocLayoutV3EncoderLayer {
             self.self_attn_layer_norm.forward(&hidden_states)
         };
 
-        let residual = if self.normalize_before {
+        let residual = hidden_states.shallow_clone();
+        let hidden_states = if self.normalize_before {
             self.final_layer_norm.forward(&hidden_states)
         } else {
-            hidden_states.shallow_clone()
+            hidden_states
         };
-        let hidden_states = residual.shallow_clone() + self.mlp.forward(&residual);
+        let hidden_states = residual + self.mlp.forward(&hidden_states);
         if self.normalize_before {
             hidden_states
         } else {
@@ -2276,6 +2257,28 @@ fn spatial_shapes_tensor(spatial_shapes: &[(i64, i64)], device: Device) -> Tenso
         .to_device(device)
 }
 
+fn build_decoder_sources(
+    decoder_input_proj: &[ConvBnSeq],
+    encoder_features: &[Tensor],
+    num_feature_levels: usize,
+) -> Vec<Tensor> {
+    let mut sources = Vec::with_capacity(num_feature_levels);
+    for (level, source) in encoder_features.iter().enumerate() {
+        sources.push(decoder_input_proj[level].forward(source));
+    }
+    if num_feature_levels > sources.len() {
+        let base_len = sources.len();
+        sources.push(
+            decoder_input_proj[base_len].forward(encoder_features.last().expect("encoder output")),
+        );
+        for proj in &decoder_input_proj[base_len + 1..num_feature_levels] {
+            let previous = sources.last().expect("previous feature level");
+            sources.push(proj.forward(previous));
+        }
+    }
+    sources
+}
+
 fn level_start_index_tensor(spatial_shapes: &[(i64, i64)], device: Device) -> Tensor {
     let mut offset = 0;
     let mut starts = Vec::with_capacity(spatial_shapes.len());
@@ -2284,4 +2287,67 @@ fn level_start_index_tensor(spatial_shapes: &[(i64, i64)], device: Device) -> Te
         offset += height * width;
     }
     Tensor::from_slice(&starts).to_device(device)
+}
+
+#[cfg(test)]
+mod tests {
+    use koharu_runtime::{Feature, Runtime};
+
+    use super::*;
+
+    #[tokio::test]
+    async fn pre_ln_encoder_layer_adds_unnormalized_residual_stream() {
+        Runtime::discover([Feature::Torch])
+            .unwrap()
+            .initialize()
+            .await
+            .unwrap();
+        let config = PPDocLayoutV3Config {
+            normalize_before: true,
+            encoder_hidden_dim: 4,
+            encoder_attention_heads: 1,
+            encoder_ffn_dim: 8,
+            ..Default::default()
+        };
+        let vs = nn::VarStore::new(Device::Cpu);
+        let layer = PPDocLayoutV3EncoderLayer::new(&(vs.root() / "layer"), &config);
+        koharu_torch::no_grad(|| {
+            for (name, mut tensor) in vs.variables() {
+                if !name.contains("layer_norm") {
+                    let _ = tensor.zero_();
+                }
+            }
+            let input = Tensor::from_slice(&[10.0f32, 20.0, 30.0, 40.0]).view([1, 1, 4]);
+            let output = layer.forward(&input, None);
+            let actual = Vec::<f32>::try_from(output.view([-1])).unwrap();
+            assert_eq!(actual, vec![10.0, 20.0, 30.0, 40.0]);
+        });
+    }
+
+    #[tokio::test]
+    async fn extra_pyramid_levels_downsample_serially_from_previous_level() {
+        Runtime::discover([Feature::Torch])
+            .unwrap()
+            .initialize()
+            .await
+            .unwrap();
+        let vs = nn::VarStore::new(Device::Cpu);
+        let root = vs.root();
+        let d_model = 8;
+        let enc_ch = 4;
+        let projs = vec![
+            ConvBnSeq::new(&(&root / "p0"), enc_ch, d_model, 1, 1, 0, 1, 1e-5),
+            ConvBnSeq::new(&(&root / "p1"), enc_ch, d_model, 3, 2, 1, 1, 1e-5),
+            ConvBnSeq::new(&(&root / "p2"), d_model, d_model, 3, 2, 1, 1, 1e-5),
+        ];
+        let enc_feats = vec![Tensor::ones(
+            [1, enc_ch, 16, 16],
+            (Kind::Float, Device::Cpu),
+        )];
+        let sources = koharu_torch::no_grad(|| build_decoder_sources(&projs, &enc_feats, 3));
+        assert_eq!(sources.len(), 3);
+        assert_eq!(sources[0].size(), [1, d_model, 16, 16]);
+        assert_eq!(sources[1].size(), [1, d_model, 8, 8]);
+        assert_eq!(sources[2].size(), [1, d_model, 4, 4]);
+    }
 }

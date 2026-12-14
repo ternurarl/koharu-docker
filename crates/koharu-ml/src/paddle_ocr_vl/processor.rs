@@ -78,6 +78,93 @@ impl Default for PaddleOCRVLImageProcessor {
     }
 }
 
+impl PaddleOCRVLImageProcessor {
+    pub(crate) fn preprocess(
+        &self,
+        image: &DynamicImage,
+        task: PaddleOCRVLTask,
+        device: Device,
+    ) -> Result<(Tensor, [i64; 3])> {
+        ensure!(
+            image.width() > 0 && image.height() > 0,
+            "image dimensions must be non-zero"
+        );
+        let image =
+            if task == PaddleOCRVLTask::Spotting && image.width() < 1500 && image.height() < 1500 {
+                image.resize_exact(
+                    image.width() * 2,
+                    image.height() * 2,
+                    image::imageops::FilterType::Lanczos3,
+                )
+            } else {
+                image.clone()
+            };
+        let rgb = image.to_rgb8();
+        let mut pixels = Tensor::from_slice(rgb.as_raw())
+            .view([1, i64::from(rgb.height()), i64::from(rgb.width()), 3])
+            .permute([0, 3, 1, 2]);
+        if self.do_resize {
+            if self.resample != 3 {
+                bail!("PaddleOCR-VL only supports Transformers' bicubic resampling mode");
+            }
+            let max_pixels = if task == PaddleOCRVLTask::Spotting {
+                2048 * 28 * 28
+            } else {
+                self.max_pixels
+            };
+            let (target_height, target_width) = smart_resize(
+                i64::from(rgb.height()),
+                i64::from(rgb.width()),
+                self.patch_size * self.merge_size,
+                self.min_pixels,
+                max_pixels,
+            )?;
+            // Torch does not implement antialiased uint8 bicubic resize on CUDA.
+            // Match Transformers on CPU, then make the only host-to-device copy.
+            pixels = pixels.internal_upsample_bicubic2d_aa(
+                [target_height, target_width],
+                false,
+                None::<f64>,
+                None::<f64>,
+            );
+        }
+        pixels = pixels.to_device(device).to_kind(Kind::Float);
+        if self.do_rescale {
+            pixels *= self.rescale_factor;
+        }
+        if self.do_normalize {
+            ensure!(
+                self.image_mean.len() == 3 && self.image_std.len() == 3,
+                "PaddleOCR-VL image_mean and image_std must contain three values"
+            );
+            let mean = Tensor::from_slice(&self.image_mean)
+                .view([1, 3, 1, 1])
+                .to_device(device);
+            let std = Tensor::from_slice(&self.image_std)
+                .view([1, 3, 1, 1])
+                .to_device(device);
+            pixels = (pixels - mean) / std;
+        }
+
+        let [_, _, height, width] = <[i64; 4]>::try_from(pixels.size())
+            .map_err(|size| anyhow::anyhow!("unexpected PaddleOCR-VL pixel shape {size:?}"))?;
+        let patch = self.patch_size;
+        ensure!(
+            patch > 0 && height > 0 && width > 0 && height % patch == 0 && width % patch == 0,
+            "PaddleOCR-VL tensor dimensions {height}x{width} must be positive multiples of patch_size {patch}"
+        );
+        let grid_t = 1;
+        let grid_h = height / patch;
+        let grid_w = width / patch;
+        let pixel_values = pixels
+            .reshape([1, grid_t, 3, grid_h, patch, grid_w, patch])
+            .permute([0, 1, 3, 5, 2, 4, 6])
+            .reshape([grid_t * grid_h * grid_w, 3, patch, patch]);
+
+        Ok((pixel_values, [grid_t, grid_h, grid_w]))
+    }
+}
+
 #[derive(Debug)]
 pub(crate) struct Processor {
     image_processor: PaddleOCRVLImageProcessor,
@@ -111,79 +198,7 @@ impl Processor {
         task: PaddleOCRVLTask,
         device: Device,
     ) -> Result<(Tensor, [i64; 3])> {
-        ensure!(
-            image.width() > 0 && image.height() > 0,
-            "image dimensions must be non-zero"
-        );
-        let image =
-            if task == PaddleOCRVLTask::Spotting && image.width() < 1500 && image.height() < 1500 {
-                image.resize_exact(
-                    image.width() * 2,
-                    image.height() * 2,
-                    image::imageops::FilterType::Lanczos3,
-                )
-            } else {
-                image.clone()
-            };
-        let rgb = image.to_rgb8();
-        let max_pixels = if task == PaddleOCRVLTask::Spotting {
-            2048 * 28 * 28
-        } else {
-            self.image_processor.max_pixels
-        };
-        let (height, width) = smart_resize(
-            i64::from(rgb.height()),
-            i64::from(rgb.width()),
-            self.image_processor.patch_size * self.image_processor.merge_size,
-            self.image_processor.min_pixels,
-            max_pixels,
-        )?;
-
-        let mut pixels = Tensor::from_slice(rgb.as_raw())
-            .view([1, i64::from(rgb.height()), i64::from(rgb.width()), 3])
-            .permute([0, 3, 1, 2]);
-        if self.image_processor.do_resize {
-            if self.image_processor.resample != 3 {
-                bail!("PaddleOCR-VL only supports Transformers' bicubic resampling mode");
-            }
-            // Torch does not implement antialiased uint8 bicubic resize on CUDA.
-            // Match Transformers on CPU, then make the only host-to-device copy.
-            pixels = pixels.internal_upsample_bicubic2d_aa(
-                [height, width],
-                false,
-                None::<f64>,
-                None::<f64>,
-            );
-        }
-        pixels = pixels.to_device(device).to_kind(Kind::Float);
-        if self.image_processor.do_rescale {
-            pixels *= self.image_processor.rescale_factor;
-        }
-        if self.image_processor.do_normalize {
-            ensure!(
-                self.image_processor.image_mean.len() == 3
-                    && self.image_processor.image_std.len() == 3,
-                "PaddleOCR-VL image_mean and image_std must contain three values"
-            );
-            let mean = Tensor::from_slice(&self.image_processor.image_mean)
-                .view([1, 3, 1, 1])
-                .to_device(device);
-            let std = Tensor::from_slice(&self.image_processor.image_std)
-                .view([1, 3, 1, 1])
-                .to_device(device);
-            pixels = (pixels - mean) / std;
-        }
-
-        let grid_t = 1;
-        let grid_h = height / self.image_processor.patch_size;
-        let grid_w = width / self.image_processor.patch_size;
-        let patch = self.image_processor.patch_size;
-        let pixel_values = pixels
-            .view(&[1, grid_t, 3, grid_h, patch, grid_w, patch][..])
-            .permute([0, 1, 3, 5, 2, 4, 6])
-            .reshape([grid_t * grid_h * grid_w, 3, patch, patch]);
-
-        Ok((pixel_values, [grid_t, grid_h, grid_w]))
+        self.image_processor.preprocess(image, task, device)
     }
 
     pub(crate) fn encode_prompt(
@@ -287,5 +302,22 @@ mod tests {
     #[test]
     fn smart_resize_rejects_extreme_aspect_ratios() {
         assert!(smart_resize(28, 28 * 201, 28, 112_896, 1_003_520).is_err());
+    }
+
+    #[tokio::test]
+    async fn preprocess_without_resize_reshapes_using_actual_dimensions() -> Result<()> {
+        koharu_runtime::Runtime::discover([koharu_runtime::Feature::Torch])?
+            .initialize()
+            .await?;
+        let processor = PaddleOCRVLImageProcessor {
+            do_resize: false,
+            ..Default::default()
+        };
+        let image = DynamicImage::new_rgb8(56, 28);
+        let (pixel_values, grid) =
+            processor.preprocess(&image, PaddleOCRVLTask::Ocr, Device::Cpu)?;
+        assert_eq!(grid, [1, 2, 4]);
+        assert_eq!(pixel_values.size(), [8, 3, 14, 14]);
+        Ok(())
     }
 }

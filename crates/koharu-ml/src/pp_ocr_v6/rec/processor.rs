@@ -50,8 +50,10 @@ impl Default for PPOCRV6MediumRecImageProcessor {
             do_convert_rgb: true,
             do_normalize: true,
             do_pad: true,
-            image_mean: vec![0.485, 0.456, 0.406],
-            image_std: vec![0.229, 0.224, 0.225],
+            // Matches Transformers `IMAGENET_STANDARD_MEAN` / `IMAGENET_STANDARD_STD`
+            // used by `PPOCRV6SmallRecImageProcessor` after RGB -> BGR conversion.
+            image_mean: vec![0.5, 0.5, 0.5],
+            image_std: vec![0.5, 0.5, 0.5],
             rescale_factor: 1.0 / 255.0,
             resample: 2,
             max_image_width: 3200,
@@ -79,14 +81,17 @@ impl PPOCRV6MediumRecImageProcessor {
         }
         let rgb = image.to_rgb8();
         let (width, height) = rgb.dimensions();
+        if width == 0 || height == 0 {
+            bail!("PP-OCRv6 recognition requires a non-empty image");
+        }
         let mut pixel_values = Tensor::from_slice(rgb.as_raw())
             .view([1, height as i64, width as i64, 3])
             .permute([0, 3, 1, 2])
             .to_kind(Kind::Float)
             .to_device(device);
 
-        let target_width = self.target_width(height as i64, width as i64);
         if self.do_resize {
+            let target_width = self.target_width(height as i64, width as i64);
             // Transformers explicitly disables antialiasing here to match cv2.resize.
             pixel_values = match self.resample {
                 0 => pixel_values.upsample_nearest2d(
@@ -126,9 +131,10 @@ impl PPOCRV6MediumRecImageProcessor {
                 .to_device(device);
             pixel_values = (pixel_values - mean) / std;
         }
-        if self.do_pad && target_width < self.pad_size.width {
+        let current_width = pixel_values.size()[3];
+        if self.do_pad && current_width < self.pad_size.width {
             pixel_values =
-                pixel_values.constant_pad_nd([0, self.pad_size.width - target_width, 0, 0]);
+                pixel_values.constant_pad_nd([0, self.pad_size.width - current_width, 0, 0]);
         }
         Ok(pixel_values)
     }
@@ -160,7 +166,7 @@ impl PPOCRV6MediumRecImageProcessor {
             selected_scores.push(score);
         }
         let score = if selected_scores.is_empty() {
-            f32::NAN
+            0.0
         } else {
             selected_scores.iter().sum::<f32>() / selected_scores.len() as f32
         };
@@ -194,5 +200,64 @@ mod tests {
         assert_eq!(processor.target_width(48, 100), 100);
         assert_eq!(processor.target_width(100, 100), 48);
         assert_eq!(processor.target_width(10, 1000), 3200);
+    }
+
+    #[test]
+    fn recognition_rejects_zero_sized_images() {
+        let processor = PPOCRV6MediumRecImageProcessor::default();
+        assert!(
+            processor
+                .preprocess(&DynamicImage::new_rgb8(0, 48), Device::Cpu)
+                .is_err()
+        );
+        assert!(
+            processor
+                .preprocess(&DynamicImage::new_rgb8(48, 0), Device::Cpu)
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn recognition_without_resize_pads_actual_width_and_uses_standard_bgr_normalization() {
+        koharu_runtime::Runtime::discover([koharu_runtime::Feature::Torch])
+            .unwrap()
+            .initialize()
+            .await
+            .unwrap();
+        let processor = PPOCRV6MediumRecImageProcessor {
+            do_resize: false,
+            ..Default::default()
+        };
+        let image = DynamicImage::ImageRgb8(image::RgbImage::from_pixel(
+            100,
+            100,
+            image::Rgb([255, 128, 0]),
+        ));
+        let tensor = processor.preprocess(&image, Device::Cpu).unwrap();
+        assert_eq!(tensor.size(), [1, 3, 100, 320]);
+        let b = f32::try_from(tensor.get(0).get(0).get(0).get(0)).unwrap();
+        let g = f32::try_from(tensor.get(0).get(1).get(0).get(0)).unwrap();
+        let r = f32::try_from(tensor.get(0).get(2).get(0).get(0)).unwrap();
+        assert!((b - (-1.0)).abs() < 1e-5);
+        assert!((g - ((128.0 / 255.0 - 0.5) / 0.5)).abs() < 1e-5);
+        assert!((r - 1.0).abs() < 1e-5);
+    }
+
+    #[tokio::test]
+    async fn recognition_all_blank_emits_finite_zero_score() {
+        koharu_runtime::Runtime::discover([koharu_runtime::Feature::Torch])
+            .unwrap()
+            .initialize()
+            .await
+            .unwrap();
+        let processor = PPOCRV6MediumRecImageProcessor {
+            character_list: vec!["blank".into(), "a".into()],
+            ..Default::default()
+        };
+        let probs = Tensor::from_slice(&[0.9f32, 0.1, 0.95, 0.05, 0.8, 0.2]).view([1, 3, 2]);
+        let result = processor.postprocess(&probs).unwrap();
+        assert_eq!(result.text, "");
+        assert!(result.score.is_finite());
+        assert_eq!(result.score, 0.0);
     }
 }
