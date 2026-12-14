@@ -17,8 +17,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::{ApiError, ApiResult};
 use crate::project::{
-    Project, ProjectInfo, ProjectLibrary, ProjectSummary, import_images, source_image,
-    validate_project_name,
+    Project, ProjectInfo, ProjectLibrary, ProjectSummary, import_images, project_name, source_image,
 };
 use crate::state::AppState;
 
@@ -78,6 +77,9 @@ async fn list_projects(State(app): State<AppState>) -> ApiResult<Json<ListProjec
     }))
 }
 
+/// Creates a project and opens it. A name that cannot be stored is a `400` and
+/// a name that is already taken is a `409`; see the `ProjectError` mapping in
+/// error.rs.
 async fn create_project(
     State(app): State<AppState>,
     Json(req): Json<CreateProjectRequest>,
@@ -110,8 +112,7 @@ async fn open_project_in(
     library: &ProjectLibrary,
     requested_name: &str,
 ) -> ApiResult<ProjectInfo> {
-    let name = validate_project_name(requested_name)
-        .map_err(|error| ApiError::bad_request(error.to_string()))?;
+    let name = project_name(requested_name)?;
     let mut guard = project.lock().await;
     if let Some(active) = guard.as_ref()
         && active.name == name
@@ -142,8 +143,7 @@ async fn delete_project_in(
     library: &ProjectLibrary,
     requested_name: &str,
 ) -> ApiResult<()> {
-    let name = validate_project_name(requested_name)
-        .map_err(|error| ApiError::bad_request(error.to_string()))?;
+    let name = project_name(requested_name)?;
     let mut guard = project.lock().await;
     if guard.as_ref().is_some_and(|active| active.name == name) {
         *guard = None;
@@ -365,7 +365,138 @@ fn webp_response(bytes: Vec<u8>) -> Response {
 
 #[cfg(test)]
 mod tests {
+    use std::{collections::HashMap, sync::Arc};
+
+    use parking_lot::Mutex;
+
     use super::*;
+    use crate::state::{App, EventBus, RunningPipelines, StagedSecrets};
+
+    /// The routes need the assembled server state but no configured one: every
+    /// config manager here is in-memory, so a test never reads or writes the
+    /// user's ~/.koharu/config.toml.
+    fn test_app(data: &std::path::Path) -> AppState {
+        let device = koharu_ml::Device::cpu();
+        let pipeline = koharu_pipeline::Pipeline::from_config(
+            koharu_config::Config::memory(koharu_pipeline::PipelineConfig::default()),
+            koharu_config::Config::memory(koharu_translator::ProvidersConfig::default()),
+            device.clone(),
+        )
+        .unwrap();
+        let renderer = koharu_renderer::Renderer::from_config(koharu_config::Config::memory(
+            koharu_renderer::TypesettingConfig::default(),
+        ))
+        .unwrap();
+        let (shutdown, _) = tokio::sync::watch::channel(false);
+        Arc::new(App {
+            version: "test".to_owned(),
+            device,
+            pipeline,
+            renderer,
+            project: tokio::sync::Mutex::new(None),
+            library: ProjectLibrary::new(data.join("projects")).unwrap(),
+            jobs: Mutex::new(HashMap::new()),
+            cancels: Mutex::new(HashMap::new()),
+            secrets: Mutex::new(StagedSecrets::default()),
+            running: RunningPipelines::default(),
+            bus: EventBus::new(),
+            data_dir: data.to_path_buf(),
+            shutdown,
+            tasks: Mutex::new(Vec::new()),
+        })
+    }
+
+    #[tokio::test]
+    async fn create_project_route_maps_an_unusable_name_to_bad_request() {
+        let data = tempfile::tempdir().unwrap();
+        let app = test_app(data.path());
+
+        for name in ["../escape", "", "  ", "CON", "trailing."] {
+            let error = create_project(
+                State(app.clone()),
+                Json(CreateProjectRequest {
+                    name: name.to_owned(),
+                }),
+            )
+            .await
+            .err()
+            .expect("an unusable name must not create a project");
+            assert_eq!(error.status, 400, "{name:?}: {error:?}");
+        }
+        assert!(app.library.list().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn create_project_route_maps_an_existing_name_to_conflict() {
+        let data = tempfile::tempdir().unwrap();
+        let app = test_app(data.path());
+
+        let info = create_project(
+            State(app.clone()),
+            Json(CreateProjectRequest {
+                name: "Book".to_owned(),
+            }),
+        )
+        .await
+        .expect("a fresh name creates the project")
+        .0;
+        assert_eq!(info.name, "Book");
+        assert_eq!(app.library.list().unwrap().len(), 1);
+
+        let error = create_project(
+            State(app.clone()),
+            Json(CreateProjectRequest {
+                name: "  Book  ".to_owned(),
+            }),
+        )
+        .await
+        .err()
+        .expect("an existing name must not create a second project");
+        assert_eq!(error.status, 409, "{error:?}");
+        assert_eq!(app.library.list().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn opening_and_deleting_a_missing_project_report_not_found() {
+        let data = tempfile::tempdir().unwrap();
+        let app = test_app(data.path());
+
+        let error = open_project(
+            State(app.clone()),
+            Json(OpenProjectRequest {
+                name: "Missing".to_owned(),
+            }),
+        )
+        .await
+        .err()
+        .expect("opening a missing project must fail");
+        assert_eq!(error.status, 404, "{error:?}");
+
+        let error = delete_project(State(app.clone()), Path("Missing".to_owned()))
+            .await
+            .err()
+            .expect("deleting a missing project must fail");
+        assert_eq!(error.status, 404, "{error:?}");
+
+        for name in ["../escape", ""] {
+            let error = open_project(
+                State(app.clone()),
+                Json(OpenProjectRequest {
+                    name: name.to_owned(),
+                }),
+            )
+            .await
+            .err()
+            .expect("an unusable name must not open a project");
+            assert_eq!(error.status, 400, "{name:?}: {error:?}");
+
+            let error = delete_project(State(app.clone()), Path(name.to_owned()))
+                .await
+                .err()
+                .expect("an unusable name must not delete a project");
+            assert_eq!(error.status, 400, "{name:?}: {error:?}");
+        }
+    }
 
     #[tokio::test]
     async fn reopening_the_active_project_is_idempotent() {
